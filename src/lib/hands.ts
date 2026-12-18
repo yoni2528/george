@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { useStore } from "../store";
 import { answerConfirm, approves, beginAnswer, saysNo, saysYes, useConfirm } from "./confirm";
-import { flash } from "./local";
+import { flash, shortCommand } from "./local";
 import { isOwnVoice, noteSpeech, stopSpeaking, useVoice } from "./voice";
 
 /** Talking to George with no key held. Asleep he waits for "Hey George"; awake, whatever is
@@ -69,6 +69,7 @@ export function cannotListen(): string {
 }
 
 interface Hooks {
+  canFinish: () => boolean;
   /** Something said to George, in full. */
   request: (said: string) => void;
   /** Stop everything. Says whether there was anything to stop. */
@@ -90,11 +91,16 @@ interface Utterance {
   began: number;
   /** When it was last quiet, and the words up to then. */
   ended: number;
+  transcriptMs?: number;
+  quiet?: number;
+  short?: boolean;
+  pauseReason?: string;
+  endAt?: number;
   text: Promise<string> | null;
 }
 
 /** Listen until what's returned is called. */
-export function listenHandsFree({ request, stop }: Hooks): () => void {
+export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void {
   let now: Utterance | null = null;
   let quietFrom = Date.now();
   let over = false;
@@ -121,10 +127,23 @@ export function listenHandsFree({ request, stop }: Hooks): () => void {
   /** At a pause, before it's known to be the end: what can't wait for that. */
   const soon = (it: Utterance, said: string) => {
     if (over || it.began <= closedAt || !said || isOwnVoice(said)) return;
-    if (!awake()) return void (afterTheName(said) !== null && wake());
+    if (!awake()) {
+      it.pauseReason = "wake";
+      return void (afterTheName(said) !== null && wake());
+    }
     quietFrom = Date.now();
     if (NOISE.test(plain(said))) return;
     if (useConfirm.getState().asking) beginAnswer();
+    else if (now !== it) it.pauseReason = "late";
+    else if (it.pauseReason !== "resumed") {
+      const made = judge(said, true);
+      if (made.as !== "request" || !shortCommand(made.text)) it.pauseReason = "other";
+      else if (byKey() || useVoice.getState().speaking || !canFinish()) it.pauseReason = "busy";
+      else {
+        it.pauseReason = "requested";
+        void invoke("ear_short_command", { id: it.id }).catch(() => { it.pauseReason = "unavailable"; });
+      }
+    }
     // Talked over: he lets the user speak, as a person would.
     if (useVoice.getState().speaking) stopSpeaking();
   };
@@ -157,7 +176,10 @@ export function listenHandsFree({ request, stop }: Hooks): () => void {
       return doze();
     }
     stopSpeaking();
-    await noteSpeech({ downAt: it.began, upAt: it.ended, textAt: Date.now(), early: true });
+    await noteSpeech({
+      downAt: it.began, upAt: it.ended, textAt: Date.now(), early: true,
+      quietMs: it.quiet, short: it.short, pauseReason: it.short ? "short" : it.pauseReason ?? "noPreview", transcriptMs: it.transcriptMs, endAt: it.endAt,
+    });
     if (!over && it.began > closedAt) request(words);
   };
 
@@ -173,18 +195,28 @@ export function listenHandsFree({ request, stop }: Hooks): () => void {
       if (now?.id !== payload.id) return;
       const it = now;
       it.ended = Date.now();
-      const text = write(payload.wav);
+      const text = write(payload.wav).then((said) => {
+        if (it.text === text) it.transcriptMs = Date.now() - it.ended;
+        return said;
+      });
       it.text = text;
       void text.then((said) => it.text === text && soon(it, said.trim()));
     }),
     listen<{ id: number }>("ear:more", ({ payload }) => {
-      if (now?.id === payload.id) now.text = null;
+      if (now?.id === payload.id) {
+        now.text = null;
+        now.transcriptMs = undefined;
+        now.pauseReason = "resumed";
+      }
     }),
-    listen<{ id: number; wav: string | null }>("ear:end", ({ payload }) => {
+    listen<{ id: number; wav: string | null; quiet: number; short: boolean }>("ear:end", ({ payload }) => {
       useEar.setState({ hearing: false });
       if (now?.id !== payload.id) return;
       const it = now;
       now = null;
+      it.endAt = Date.now();
+      it.quiet = payload.quiet;
+      it.short = payload.short;
       if (payload.wav) {
         it.ended = Date.now();
         it.text = write(payload.wav);

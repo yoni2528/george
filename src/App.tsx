@@ -14,6 +14,8 @@ import { canListen, cancelListening, finishListening, startListening, stopSpeaki
 import { stopTurn } from "./lib/chat";
 import { closeBar, barConversation, startBar } from "./lib/bar";
 import { followPhones, phoneTarget } from "./lib/phone";
+import { explicitFact, memoryCommand } from "./lib/memory";
+import { shortcutRequest } from "./lib/navigation";
 import { flash, matchLocal, tryLocal } from "./lib/local";
 import { followRecording, recordingCommand, refreshRoutines, stopRecording, tryRecording, useRecording } from "./lib/recording";
 import { endConversation, listenHandsFree } from "./lib/hands";
@@ -79,7 +81,8 @@ function heardSoFar(heardNow: string, settled: boolean): void {
   const all = words(heard);
   // Too little to act on, or something George does itself once the sentence is over.
   if (all.length < 4) return settled ? say("too few words yet") : undefined;
-  if (recordingCommand(heardNow) || matchLocal(heardNow, spokenFrom())) return say("a local command, kept for the end");
+  if (memoryCommand(heardNow) || explicitFact(heardNow) || /^(?:תזכור|זכור|תשמור בזיכרון|remember) /i.test(heardNow)) return;
+  if (shortcutRequest(heardNow) !== undefined || recordingCommand(heardNow) || matchLocal(heardNow, spokenFrom())) return say("a local command, kept for the end");
   const rest = continuation(heard);
   if (rest === null || !rest.trim()) return settled ? say("nothing new since the last handover") : undefined;
   // Mid-speech, a few words at a time is too choppy to be of use: wait for a phrase.
@@ -236,6 +239,7 @@ export function App() {
   useEffect(() => {
     if (!handsFree || !canHear) return;
     return listenHandsFree({
+      canFinish: () => !phoneTarget() && !useRecording.getState().active && !Object.keys(useStore.getState().running).length,
       request: (said) => {
         handedOver = [];
         answering = null;

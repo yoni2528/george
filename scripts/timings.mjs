@@ -1,5 +1,5 @@
 // Sums up George's timings: where the time goes, and what's slowest.
-//   node scripts/timings.mjs [--days 7] [--build <text>] [--file <path>]
+//   node scripts/timings.mjs [--days 7] [--build <text>] [--file <path>] [--speed]
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -37,6 +37,44 @@ const line = (label, s) => console.log(`  ${label.padEnd(34)} ${String(s.n).padS
 const head = (title) => console.log(`\n${title}\n  ${"".padEnd(34)}    n    typical  slow (90%)`);
 const groups = (list, key) => Object.entries(Object.groupBy(list, key));
 
+// Aggregate only. Avoid printing private tool details, destinations or transcripts.
+if (process.argv.includes("--speed")) {
+  const recent = rows.filter((r) => r.device === "computer");
+  if (!recent.length) console.log("No instrumented computer requests yet.");
+  for (const [label, all] of groups(recent, (r) => [
+    r.build, r.finding || r.action, r.finding === "live" ? r.model : "",
+    r.spoken ? r.short === undefined ? "voice" : r.short ? "short pause" : "full pause" : "typed",
+    r.screen?.legacy ? "legacy" : r.screen?.captures ? r.screen.nativeFrames === r.screen.captures ? "native" : "fallback" : "",
+  ].filter(Boolean).join(" · "))) {
+    const done = all.filter((r) => r.end === "done");
+    console.log(`\n${label}   ${done.length}/${all.length} completed, ${all.filter((r) => r.end === "stopped").length} stopped`);
+    console.log("  milliseconds per request              n       p50       p90");
+    const metric = (name, get) => {
+      const s = stats(done.map(get).filter(Number.isFinite));
+      if (s) console.log(`  ${name.padEnd(34)} ${String(s.n).padStart(4)} ${s.mid.toFixed(1).padStart(9)} ${s.slow.toFixed(1).padStart(9)}`);
+    };
+    for (const key of ["silence", "whisper", "afterSpeech", "firstStep", "tools", "act", "total"]) metric(key, (r) => r.ms[key]);
+    metric("shortcut through verification", (r) => r.screen?.shortcutVerifiedUs / 1000);
+    metric("capture + sampling", (r) => r.screen?.captureUs / 1000);
+    metric("native JPEG", (r) => r.screen?.jpegUs / 1000);
+    const reasons = all.filter((r) => r.pauseReason);
+    if (reasons.length) console.log("  Pause decisions:", Object.fromEntries([...groups(reasons, (r) => r.pauseReason)].map(([k, rows]) => [k, rows.length])));
+    metric("pauses between commands", (r) => r.screen?.betweenMs);
+    metric("waiting for user control", (r) => r.screen?.quietMs);
+    metric("settling sleeps", (r) => r.screen?.settleMs);
+    metric("opening wait (part of tools)", (r) => r.screen?.openMs);
+    metric("mean first token per reply", (r) => r.screen?.firstTokenMs / r.screen?.replies);
+    if (all.some((r) => r.screen)) {
+      const sum = (key) => all.reduce((n,r) => n + (r.screen?.[key] ?? 0), 0);
+      if (all.some((r) => r.screen?.timeouts !== undefined)) {
+        console.log(`  All attempts: ${sum("timeouts")} model timeouts (${sum("timeoutMs")} ms), ${sum("restarts")} retries, ${sum("trimmedWaits")} trailing waits omitted (${sum("trimmedWaitMs")} ms requested)`);
+      }
+      console.log(`  All attempts: ${sum("rounds")} model rounds, ${sum("nativeFrames")}/${sum("captures")} native frames, ${sum("unchanged")} similar screens, ${sum("openTimeout")} open timeouts`);
+    }
+  }
+  process.exit();
+}
+
 const STAGES = {
   transcribe: "let go → transcript ready",
   toAgent: "ready → handed to the agent",
@@ -46,7 +84,7 @@ const STAGES = {
   firstWord: "waiting → first word",
   firstSound: "waiting → first sound",
   makeVoice: "  of it, making the voice",
-  model: "model's time in all",
+  model: "agent wall time outside tools",
   tools: "steps' time in all",
   act: "doing it",
   total: "waiting → finished",

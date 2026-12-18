@@ -1,6 +1,8 @@
 // Hebrew for messages the native side returns and the window shows, keyed by their exact English.
 export const RUST: Record<string, string> = {
   // Agents
+  "The model took too long to answer.": "המודל לא ענה בזמן. עצרתי.",
+  "The model stopped responding after a step. Check the screen before continuing.": "המודל הפסיק לענות אחרי פעולה. כדאי לבדוק מה קרה על המסך לפני שממשיכים.",
   "This version of OpenCode can't work on the screen.": "הגרסה הזו של OpenCode לא יכולה לעבוד על המסך.",
   "It stopped with an error.": "זה נעצר עם שגיאה.",
   "Claude Code isn't installed.": "Claude Code לא מותקן.",

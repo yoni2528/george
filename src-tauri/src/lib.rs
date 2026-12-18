@@ -3,6 +3,8 @@ mod act;
 mod bar;
 mod buddy;
 mod blue;
+#[cfg(target_os = "macos")]
+mod capture_mac;
 mod chat;
 mod confirm;
 mod controller;
@@ -15,11 +17,14 @@ mod keys;
 mod page;
 mod live;
 mod local;
+mod memory;
+mod navigation;
 mod phone;
 mod web;
 mod pointer;
 mod recorder;
 mod release;
+mod speed;
 mod stt;
 mod sys;
 mod tts;
@@ -269,6 +274,8 @@ pub fn run() {
             timing_write,
             chats_read,
             chats_write,
+            memory::memory_read,
+            memory::memory_write,
             open_link,
             guard::guard_arm,
             phone::phones,
@@ -318,6 +325,7 @@ pub fn run() {
             ear::ear_start,
             ear::ear_stop,
             ear::ear_awake,
+            ear::ear_short_command,
             stt::record_start,
             stt::record_stop,
             stt::record_snapshot,

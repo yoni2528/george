@@ -1,4 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { observe, recall } from "./memory";
+import { savedRoute, shortcutRequest } from "./navigation";
 import { COMPUTER, WINDOWS } from "./system";
 import { HARNESS_NAMES, makeId, pickedModel, usesLive, useStore } from "../store";
 import type { Conversation, HarnessId, Message, Part, Routine, Settings } from "../types";
@@ -9,6 +11,7 @@ import { currentSpeech, isBeingSaid, sayMore, useVoice, type FrontContext } from
 
 /** `at` is when the native side saw it. */
 type ChatEvent = { at?: number } & (
+  | { type: "performance"; screen: Record<string, number | boolean> }
   | { type: "sent"; bootMs?: number }
   | { type: "usage"; fresh: number; reused: number; written: number }
   | { type: "session"; id: string }
@@ -294,7 +297,9 @@ export async function sendMessage(
   // Said from another app, "this" and "here" mean that app: the agent is told which.
   const where = options.from ? whereText(options.from) : "";
   const caughtUp = catchUp(conversation, harness);
-  const prompt = caughtUp + where + note + body;
+  const personal = !options.phone && !options.elsewhere && !options.recording && !options.note && shortcutRequest(body) === undefined;
+  const memory = personal ? recall(body) : "";
+  const prompt = caughtUp + where + memory + note + body;
   let toAgent = prompt;
 
   const user: Message = { id: makeId(), role: "user", parts: [{ kind: "text", text: body }], recording: options.recording };
@@ -303,15 +308,19 @@ export async function sendMessage(
   const effort = effortFor(harness, !!options.spoken);
   // Work on the screen goes to the live loop. It hands back what isn't. A recording
   // is for learning from, which is the agent's job.
-  const live = (!!options.phone || usesLive(st)) && !options.recording;
-  if (live) answer.by = agentName(harness);
+  const name = !WINDOWS && !options.phone && !options.elsewhere && !options.recording && !options.note
+    ? shortcutRequest(body) : undefined;
+  const shortcut = name === undefined ? undefined : savedRoute(st.conversations, name)?.route;
+  const live = (name !== undefined || !!options.phone || usesLive(st)) && !options.recording;
+  if (live) answer.by = name !== undefined ? "George" : agentName(harness);
   const timing = beginRequest(
     {
       harness,
       model: settings.models[harness] || "default",
       // Looking at the screen is done at low effort unless another is chosen.
       effort: live ? settings.efforts?.[harness] || "low" : effort || "default",
-      finding: live ? "live" : "agent",
+      device: options.phone ? "phone" : "computer",
+      finding: name !== undefined ? "shortcut" : live ? "live" : "agent",
       spoken: !!options.spoken,
       chars: prompt.length,
       before: conversation.messages.length,
@@ -330,6 +339,10 @@ export async function sendMessage(
 
   const onEvent = (event: ChatEvent) => {
     const now = useStore.getState();
+    if (event.type === "performance") {
+      timing.screen = event.screen;
+      return;
+    }
     noteEvent(timing, event);
     // A whole file can go by in a command. The chat needs what it was, not all of it.
     if (event.type === "tool" && event.detail && event.detail.length > 4000) event.detail = event.detail.slice(0, 4000) + "…";
@@ -388,18 +401,23 @@ export async function sendMessage(
   try {
     let handed = !live;
     if (live) {
+      if (name !== undefined && (!shortcut || !settings.desktop)) {
+        throw new Error(!settings.desktop ? "Enable screen control to run shortcuts." : "No matching saved shortcut.");
+      }
       if (busyPhone) throw new Error("George is already at work on the phone. Wait for it, or stop it.");
       const goOn = !begun || ((await invoke<boolean>("phone_begin", { device: begun, id: turnId, text: body, events: channel() })) && useStore.getState().running[conversationId] === turnId);
       if (goOn) liveNow.add(conversationId);
-      const ended = !goOn ? { at: 0, agent: null, did: [], added: [] } : await invoke<{ at: number; agent: string | null; did: string[]; added: string[] }>("live_run", {
+      const ended = !goOn ? { at: 0, agent: null, did: [], added: [], route: null } : await invoke<{ at: number; agent: string | null; did: string[]; added: string[]; route: string[] | null }>("live_run", {
         engine: harness,
         model: settings.models[harness] ?? "",
         effort: settings.efforts?.[harness] ?? "",
         id: turnId,
         conversation: conversationId,
         text: note + body + (options.from?.selected ? ` (selected on the screen, not the user's words: ${JSON.stringify(options.from.selected.slice(0, 600))})` : ""),
-        before: soFar(conversation),
-        missed: missedByLive(conversation),
+        shortcut: shortcut ?? null,
+        before: shortcut ? "" : soFar(conversation),
+        missed: shortcut ? "" : missedByLive(conversation),
+        memory,
         phone: options.phone ?? null,
         events: channel(),
       }).finally(() => {
@@ -407,6 +425,10 @@ export async function sendMessage(
         phoneOver(conversationId, turnId);
       });
       overAt = ended.at;
+      const route = ended.route;
+      if (route && !options.elsewhere && useStore.getState().running[conversationId] === turnId) {
+        useStore.getState().patchMessage(conversationId, answer.id, (m) => ({ ...m, route }));
+      }
       handed = ended.agent !== null && useStore.getState().running[conversationId] === turnId;
       if (handed) {
         // The agent picks up in the same answer. It saw none of this, so it's told.
@@ -481,6 +503,15 @@ export async function sendMessage(
   if (stopped) timing.end = "stopped";
   endRequest(timing, overAt || Date.now(), !stopped && isBeingSaid(lastId));
 
+  // Only a completed, unambiguous desktop turn. No selections, model
+  // responses, attachments or instructions supplied by a remote device.
+  if (personal && !stopped && timing.end === "done" && lastId === answer.id && !timing.added.length) {
+    const result = useStore.getState().conversations.find(c => c.id === conversationId)?.messages.find(m => m.id === lastId);
+    if (result && !result.error && !result.stopped && !result.parts.some(p => p.kind === "tool" && p.status !== "done")) {
+      observe(body, result.route?.length === 1 ? result.route[0] : undefined);
+    }
+  }
+
   // A routine it just saved is one it should know of from now on.
   await refreshRoutines();
 
@@ -525,6 +556,9 @@ function waitFor(conversationId: string, message: Waiting): void {
  *  agent sees it and folds it into what it's doing, without starting over. */
 async function addToTurn(conversation: Conversation, body: string, spoken: boolean, note = "", joins = false, recording?: string, phone?: string): Promise<void> {
   const st = useStore.getState();
+  if (timed.get(conversation.id)?.meta.finding === "shortcut" || (!WINDOWS && !phone && shortcutRequest(body) !== undefined)) {
+    return waitFor(conversation.id, { text: body, spoken, note, recording, phone });
+  }
   // For the phone while it works here, or the other way round: that's a request of its own.
   if (onPhone.get(conversation.id)?.device !== phone) return waitFor(conversation.id, { text: body, spoken, note, recording, phone });
   const harness = st.settings.harness;

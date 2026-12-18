@@ -150,3 +150,10 @@ export const IconKeyboard = (p: P) => (
     <path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17.5 10h.01M8 14h8" />
   </Svg>
 );
+
+export const IconMemory = (p: P) => (
+  <Svg {...p}>
+    <rect x="5" y="3.5" width="15" height="17" rx="2.5" />
+    <path d="M3 8h4M3 12h4M3 16h4M11 8h5M11 12h3" />
+  </Svg>
+);

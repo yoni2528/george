@@ -26,6 +26,9 @@ export interface Message {
   error?: string;
   /** The folder of the recording this message handed over. */
   recording?: string;
+  /** Verified navigation offered for reuse. Named only by the user. */
+  route?: string[];
+  shortcut?: string;
   /** Stopped by the user before it finished. */
   stopped?: boolean;
 }

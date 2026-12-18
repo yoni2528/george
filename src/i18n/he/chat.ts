@@ -1,5 +1,19 @@
 /** Hebrew for the chat window, the sidebar, the bar, the pointer, pages, drawings and phone pairing. */
 export const CHAT: Record<string, string> = {
+  "Save navigation shortcut": "שמור קיצור ניווט",
+  "Say or type “shortcut {name}”": "אמור או הקלד ״קיצור {name}״",
+  "Forget shortcut": "שכח קיצור",
+  "Shortcut name": "שם הקיצור",
+  "That shortcut name is taken.": "כבר יש קיצור בשם הזה.",
+  "Only these destinations will open. Deleting this chat also removes the shortcut.": "רק היעדים הבאים ייפתחו. מחיקת השיחה תמחק גם את הקיצור.",
+  "No matching saved shortcut.": "לא נמצא קיצור שמור בשם הזה.",
+  "Enable screen control to run shortcuts.": "יש להפעיל שליטה במסך להפעלת קיצורים.",
+  "This shortcut is unavailable.": "הקיצור הזה לא זמין.",
+  "Shortcut interrupted.": "הקיצור נעצר.",
+  "Shortcut stopped at a protected screen.": "הקיצור נעצר במסך מוגן.",
+  "Stopped because the shortcut destination couldn't be verified.": "עצרתי כי לא הצלחתי לוודא שהגעתי ליעד הקיצור.",
+  "Couldn't open this website.": "לא הצלחתי לפתוח את האתר.",
+  "Couldn't open this app.": "לא הצלחתי לפתוח את היישום.",
   // Who answers
   "Claude Code, on your Anthropic account": "Claude Code, בחשבון Anthropic שלך",
   "Codex, on your OpenAI account": "Codex, בחשבון OpenAI שלך",

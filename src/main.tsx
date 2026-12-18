@@ -6,7 +6,8 @@ import { Bar } from "./components/Bar";
 import { Buddy } from "./components/Buddy";
 import { Ink } from "./components/Ink";
 import { Page } from "./components/Page";
-import { loadChats } from "./store";
+import { loadChats, useStore } from "./store";
+import { loadMemory, flushMemory } from "./lib/memory";
 import { WINDOWS } from "./lib/system";
 import { useLanguage } from "./i18n";
 import "./styles.css";
@@ -30,5 +31,7 @@ const draw = () =>
     </React.StrictMode>,
   );
 // Only the app keeps chats, and it opens with them.
-if (label === "main") void loadChats().finally(draw);
-else draw();
+if (label === "main") {
+  window.addEventListener("pagehide", () => void flushMemory());
+  void loadChats().then(() => loadMemory(useStore.getState().conversations)).finally(draw);
+} else draw();

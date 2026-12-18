@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useStore } from "../store";
 import { chatUse, short, totalOf } from "../lib/tokens";
-import { IconEdit, IconSearch, IconSettings, IconSidebar, IconTrash } from "./icons";
+import { IconEdit, IconMemory, IconSearch, IconSettings, IconSidebar, IconTrash } from "./icons";
 import { George } from "./George";
 import { t } from "../i18n";
 
@@ -93,6 +93,9 @@ export function Sidebar() {
           onKeyDown={(e) => e.key === "Escape" && setSearching(false)}
         />
       )}
+      <button className="side-item" aria-haspopup="dialog" onClick={() => useStore.setState({ settingsOpen: true, settingsAt: "Memory" })}>
+        <IconMemory size={17} /> {t("Memory")}
+      </button>
       <div className="side-list">
         {groups.map((g) => (
           <div key={g.name}>

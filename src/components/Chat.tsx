@@ -10,6 +10,7 @@ import { companyOf, HARNESSES, HARNESS_NAMES, installedHarnesses, modelsOf, pick
 import { addUse, chatUse, NO_TOKENS, short, totalOf } from "../lib/tokens";
 import type { HarnessId, Message, Part, ToolPart } from "../types";
 import { harnessLabel, messageText, sendMessage, stopTurn, warmUp } from "../lib/chat";
+import { savedRoute, shortcutName } from "../lib/navigation";
 import { tryLocal } from "../lib/local";
 import { discardRecording, elapsed, startRecording, stopRecording, tryRecording, useRecording } from "../lib/recording";
 import { canListen, cancelListening, finishListening, speak, startListening, stopSpeaking, useVoice } from "../lib/voice";
@@ -477,6 +478,38 @@ function AccessNote() {
   );
 }
 
+function SaveRoute({ message }: { message: Message }) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState("");
+  const key = shortcutName(name);
+  const taken = !!key && !!savedRoute(useStore.getState().conversations, key);
+  const change = (shortcut?: string) => {
+    const st = useStore.getState();
+    const chat = st.conversations.find((c) => c.messages.some((m) => m.id === message.id));
+    if (!chat || (shortcut && savedRoute(st.conversations, shortcut))) return;
+    st.patchMessage(chat.id, message.id, (m) => ({ ...m, shortcut }));
+    setEditing(false);
+  };
+  if (message.shortcut) return (
+    <div className="saved-route">
+      <span>{t("Say or type “shortcut {name}”", { name: message.shortcut })}</span>
+      <button className="btn small" onClick={() => change()}>{t("Forget shortcut")}</button>
+    </div>
+  );
+  if (!editing) return <button className="btn small" onClick={() => setEditing(true)}>{t("Save navigation shortcut")}</button>;
+  return (
+    <form className="saved-route" onSubmit={(e) => { e.preventDefault(); if (key && !taken) change(key); }}>
+      <div>{t("Only these destinations will open. Deleting this chat also removes the shortcut.")}</div>
+      <ol>{message.route?.map((step, i) => <li key={i}><bdi>{step}</bdi></li>)}</ol>
+      <input autoFocus dir="auto" aria-label={t("Shortcut name")} placeholder={t("Shortcut name")} maxLength={40}
+        value={name} onChange={(e) => setName(e.target.value)} />
+      <button className="btn small" disabled={!key || taken}>{t("Save")}</button>
+      <button type="button" className="btn small" onClick={() => setEditing(false)}>{t("Cancel")}</button>
+      {taken && <span>{t("That shortcut name is taken.")}</span>}
+    </form>
+  );
+}
+
 function AssistantMessage({ message, live, thinking, last }: { message: Message; live: boolean; thinking: boolean; last: boolean }) {
   const limited = useStore((s) => !s.settings.fullAccess);
   // A click that missed has nothing to do with what the agent may run.
@@ -529,6 +562,7 @@ function AssistantMessage({ message, live, thinking, last }: { message: Message;
       {message.error && <div className="msg-error">{t(message.error)}</div>}
       {message.stopped && <div className="msg-note">{t("Stopped")}</div>}
       {refused && <AccessNote />}
+      {!live && message.route?.length && !message.stopped && !message.error ? <SaveRoute message={message} /> : null}
       {!live && text && (
         <div className="msg-actions">
           <button

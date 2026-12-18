@@ -1,3 +1,4 @@
+import { MemoryPanel } from "./MemoryPanel";
 import { LanguageSelect } from "./LanguageSelect";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { COMPUTER, WINDOWS } from "../lib/system";
@@ -7,18 +8,19 @@ import { t } from "../i18n";
 import { DesktopPanel, HarnessPanel, ListenPanel, SpeakPanel } from "./SetupPanels";
 import { PhonePanel } from "./PhonePanel";
 import { George } from "./George";
-import { IconKeyboard, IconMic, IconPhone, IconScreen, IconSettings, IconSpeaker, IconX } from "./icons";
+import { IconMemory, IconKeyboard, IconMic, IconPhone, IconScreen, IconSettings, IconSpeaker, IconX } from "./icons";
 
 const MAC_KEYS: Record<string, string> = { ctrl: "⌃", alt: "⌥", shift: "⇧", super: "⌘", cmd: "⌘" };
 const PC_KEYS: Record<string, string> = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", super: "Win", cmd: "Win" };
 
-const TABS = ["Assistant", "Listening", "Voice", "Mac control", "Phone", "Shortcuts", "General"] as const;
+const TABS = ["Assistant", "Memory", "Listening", "Voice", "Mac control", "Phone", "Shortcuts", "General"] as const;
 type Tab = (typeof TABS)[number];
 
 /** Each page by its name in the list, and a line on what's decided there. A function, so
  *  the words follow the language shown. */
 const pages = (): Record<Tab, { name: string; lead: string; icon: ReactNode }> => ({
   Assistant: { name: t("Assistant"), lead: t("The agent that does George's thinking, on your own account."), icon: <George size={19} /> },
+  Memory: { name: t("Memory"), lead: t("Names and preferences George remembers across chats."), icon: <IconMemory size={18} /> },
   Listening: { name: t("Listening"), lead: t("How you talk to George, and where your voice becomes text."), icon: <IconMic size={18} /> },
   Voice: { name: t("Voice"), lead: t("How George sounds when he answers."), icon: <IconSpeaker size={18} /> },
   "Mac control": {
@@ -443,6 +445,7 @@ export function Settings() {
               <p>{page.lead}</p>
             </header>
             {tab === "Assistant" && <HarnessPanel />}
+            {tab === "Memory" && <MemoryPanel />}
             {tab === "Listening" && <ListenPanel />}
             {tab === "Voice" && <SpeakPanel />}
             {tab === "Mac control" && <DesktopPanel />}

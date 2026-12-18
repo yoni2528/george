@@ -22,6 +22,8 @@ use tauri::{ipc::Channel, AppHandle};
 use crate::detect::{data_dir, find_tool, tools_path};
 use crate::acp::{self, Cli};
 use crate::sys;
+use crate::navigation;
+use crate::speed::{self, Measures};
 use crate::page;
 use crate::{act, chat, confirm, guard, ink, local, now_ms, phone, pointer, recorder};
 
@@ -155,15 +157,16 @@ impl Screen {
         }
     }
 
-    fn picture(&self) -> Result<Picture, String> {
+    fn picture(&self, native: bool) -> Result<Picture, String> {
         match self {
-            Screen::Mac => take_picture(),
+            Screen::Mac => take_picture(native),
             Screen::Phone(link) => {
                 let seen = link.ask("look", json!({ "width": 720 })).map_err(|no| no.say)?;
                 let number = |k: &str| seen[k].as_f64().filter(|n| *n > 0.0).ok_or("the phone sent no picture".to_string());
                 let data = STANDARD.decode(seen["jpeg"].as_str().unwrap_or_default()).map_err(|_| "the phone's picture couldn't be read".to_string())?;
                 let field = seen["focused"].as_str().unwrap_or_default();
                 Ok(Picture {
+                    #[cfg(target_os = "macos")] raw: None,
                     data,
                     origin: (0.0, 0.0),
                     points: (number("screen_w")?, number("screen_h")?),
@@ -300,7 +303,7 @@ impl Session {
             self.thousandths = known;
             return Ok(());
         }
-        let picture = Picture { data: SQUARE.to_vec(), origin: (0.0, 0.0), points: (800.0, 500.0), size: (800.0, 500.0), about: String::new() };
+        let picture = Picture { #[cfg(target_os = "macos")] raw: None, data: SQUARE.to_vec(), origin: (0.0, 0.0), points: (800.0, 500.0), size: (800.0, 500.0), about: String::new() };
         let id = self.show("User: click the middle of the red square. Write that one command.\nThe picture is 800x500:", &picture)?;
         let mut said = String::new();
         let since = Instant::now();
@@ -439,7 +442,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if !self.alive() { return; }
         sys::stop_group(self.child.id());
+        if self.engine == Engine::Claude {
+            for _ in 0..15 {
+                if !self.alive() { return; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
 }
@@ -546,8 +557,28 @@ fn ready<'a>(slot: &'a mut Option<Session>, engine: Engine, model: &str, effort:
     slot.as_mut().ok_or_else(|| "Live didn't start.".to_string())
 }
 
+enum Sample {
+    #[cfg(target_os = "macos")]
+    Grid(Vec<u8>),
+    Exact(Vec<u8>),
+}
+
+impl Sample {
+    fn similar(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(target_os = "macos")]
+            (Self::Grid(a), Self::Grid(b)) => speed::similar(a, b),
+            (Self::Exact(a), Self::Exact(b)) => a == b,
+            #[cfg(target_os = "macos")]
+            _ => false,
+        }
+    }
+}
+
 /// One picture of the screen, and how to get from it back to the screen.
 struct Picture {
+    #[cfg(target_os = "macos")]
+    raw: Option<crate::capture_mac::Frame>,
     data: Vec<u8>,
     /// The screen's corner and size in points, and the picture's size in pixels.
     origin: (f64, f64),
@@ -558,6 +589,24 @@ struct Picture {
 }
 
 impl Picture {
+    fn sample(&self) -> Sample {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = self.raw.as_ref() {
+            return Sample::Grid(frame.sample());
+        }
+        Sample::Exact(self.data.clone())
+    }
+
+    fn encode(&mut self, _metrics: &mut Measures) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = self.raw.take() {
+            let start = Instant::now();
+            self.data = frame.jpeg()?;
+            _metrics.jpeg_us += start.elapsed().as_micros() as u64;
+        }
+        Ok(())
+    }
+
     fn to_screen(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         let inside = x >= 0.0 && y >= 0.0 && x <= self.size.0 && y <= self.size.1;
         inside.then(|| (self.origin.0 + x * self.points.0 / self.size.0, self.origin.1 + y * self.points.1 / self.size.1))
@@ -580,7 +629,8 @@ fn private_apps() -> Result<String, String> {
 /// This part of the screen as a JPEG of this size.
 #[cfg(target_os = "macos")]
 fn shoot([x, y, w, h]: [f64; 4], width: f64, height: f64) -> Result<Vec<u8>, String> {
-    let path = std::env::temp_dir().join(format!("george-live-{}.jpg", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("george-live-{}-{}.jpg", std::process::id(), NEXT.fetch_add(1, SeqCst)));
     let ok = |cmd: &mut Command| cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !ok(sys::command("/usr/sbin/screencapture").args(["-x", "-t", "jpg"]).arg(format!("-R{x},{y},{w},{h}")).arg(&path)) {
         return Err("George can't see the screen. Allow Screen Recording for it in System Settings.".into());
@@ -614,7 +664,7 @@ pub fn mirror(width: f64) -> Result<(Vec<u8>, f64, f64), String> {
     Ok((shoot([x, y, w, h], wide, high)?, wide, high))
 }
 
-fn take_picture() -> Result<Picture, String> {
+fn take_picture(_native: bool) -> Result<Picture, String> {
     // Without the permission macOS hands over bare wallpaper, and no error.
     if !recorder::can_see_screen() {
         return Err("George can't see the screen. Allow it under System Settings, Privacy & Security, Screen Recording, then quit George and open it again.".into());
@@ -626,9 +676,15 @@ fn take_picture() -> Result<Picture, String> {
     let [x, y, w, h] = recorder::screen_bounds(cx, cy).or_else(|| recorder::screen_bounds(at.0, at.1)).ok_or("no screen")?;
     let width = w.min(WIDTH).round();
     let height = (h * width / w).round();
-    let data = shoot([x, y, w, h], width, height)?;
+    #[cfg(target_os = "macos")]
+    let raw = if _native { crate::capture_mac::Frame::capture([x, y, w, h], width as usize, height as usize) } else { None };
+    #[cfg(target_os = "macos")]
+    let needs_file = raw.is_none();
+    #[cfg(windows)]
+    let needs_file = true;
+    let data = if needs_file { shoot([x, y, w, h], width, height)? } else { Vec::new() };
     let about = format!("In front: {front}. Pointer at {:.0},{:.0}.", (at.0 - x) * width / w, (at.1 - y) * height / h);
-    Ok(Picture { data, origin: (x, y), points: (w, h), size: (width, height), about })
+    Ok(Picture { #[cfg(target_os = "macos")] raw, data, origin: (x, y), points: (w, h), size: (width, height), about })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1234,10 +1290,17 @@ fn carry_out_on_phone(link: &phone::Link, line: &Line, picture: &Picture) -> Res
     }
 }
 
+fn asks_to_wait(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["wait", "pause", "delay", "second", "חכה", "לחכות", "תחכי", "המתן", "מתין", "המתנה", "שניו", "שנייה", "שניה"]
+        .iter().any(|word| lower.contains(word))
+}
+
 /// How a reply to one picture ended.
 enum Reply {
     /// Everything in it was carried out (or not): look again.
     Again,
+    Retry,
     Done,
     Agent(String),
     Stopped,
@@ -1255,9 +1318,86 @@ struct Run<'a> {
     did: Vec<String>,
     /// Something was just set in motion that takes a while to come to rest.
     unsettled: bool,
+    metrics: &'a mut Measures,
+    trail: navigation::Trail,
+}
+
+struct Observer<'a> {
+    screen: &'a Screen,
+    started: u64,
+    metrics: &'a mut Measures,
+}
+
+impl Observer<'_> {
+    fn stopped(&self) -> bool {
+        self.screen.desk().stop.load(SeqCst) || self.screen.stopped_since(self.started)
+    }
+
+    fn snapshot(&mut self) -> Result<(Picture, Sample), String> {
+        let start = Instant::now();
+        // Don't repeatedly pay for a failing API during this turn.
+        let native = !self.metrics.legacy && self.metrics.native_frames == self.metrics.captures;
+        let picture = self.screen.picture(native)?;
+        let sample = picture.sample();
+        self.metrics.captures += 1;
+        #[cfg(target_os = "macos")]
+        if picture.raw.is_some() {
+            self.metrics.native_frames += 1;
+        }
+        self.metrics.capture_us += start.elapsed().as_micros() as u64;
+        Ok((picture, sample))
+    }
+
+    fn settled(&mut self, last: Option<&Sample>, navigation: bool) -> Result<(Picture, Sample), String> {
+        let Some(last) = last else { return self.snapshot() };
+        if self.metrics.legacy || !cfg!(target_os = "macos") || matches!(self.screen, Screen::Phone(_)) {
+            let mut result = self.snapshot()?;
+            for ms in [150, 250, 400] {
+                if !result.1.similar(last) || self.stopped() { break; }
+                self.pause(ms);
+                result = self.snapshot()?;
+            }
+            if navigation {
+                for _ in 0..3 {
+                    if self.stopped() { break; }
+                    self.pause(110);
+                    let previous = result.1;
+                    result = self.snapshot()?;
+                    if result.1.similar(&previous) && !result.1.similar(last) { break; }
+                }
+            }
+            return Ok(result);
+        }
+        let began = Instant::now();
+        let schedule = if navigation { speed::NAVIGATION } else { speed::QUICK };
+        let mut previous: Option<Sample> = None;
+        for &deadline in schedule {
+            let left = deadline.saturating_sub(began.elapsed().as_millis() as u64);
+            if left == 0 && previous.is_some() && deadline != schedule[schedule.len()-1] { continue; }
+            self.pause(left);
+            let (picture, sample) = self.snapshot()?;
+            let stable = previous.as_ref().is_some_and(|p| sample.similar(p));
+            if self.stopped() || speed::ready(navigation, !sample.similar(last), stable) || deadline == schedule[schedule.len()-1] {
+                return Ok((picture, sample));
+            }
+            previous = Some(sample);
+        }
+        unreachable!("both schedules have a last frame")
+    }
+
+    fn pause(&mut self, ms: u64) {
+        let start = Instant::now();
+        std::thread::sleep(Duration::from_millis(ms));
+        self.metrics.settle_ms += start.elapsed().as_millis() as u64;
+    }
+
 }
 
 impl Run<'_> {
+    fn observer(&mut self) -> Observer<'_> {
+        Observer { screen: self.screen, started: self.started, metrics: self.metrics }
+    }
+
     fn send(&self, mut event: Value) {
         event["at"] = json!(now_ms());
         let _ = self.events.send(event);
@@ -1268,13 +1408,18 @@ impl Run<'_> {
     }
 
     /// Send one picture and carry out what comes back, line by line as it's written.
-    fn look(&mut self, session: &mut Session, text: String, picture: &Picture) -> Result<Reply, String> {
+    fn look(&mut self, session: &mut Session, text: String, picture: &Picture, keep_waits: bool) -> Result<Reply, String> {
         let asked = Instant::now();
         let began = now_ms();
         let page = self.screen.address();
         let id = session.show(&text, picture)?;
+        self.metrics.rounds += 1;
         let (mut turn, mut written, mut first) = (String::new(), String::new(), None);
         let mut outcome: Option<Reply> = None;
+        let fast_mac = cfg!(target_os = "macos") && matches!(self.screen, Screen::Mac) && !self.metrics.legacy;
+        let watchdog = fast_mac && session.engine == Engine::Claude && session.effort == "low";
+        let mut progress = asked;
+        let mut waits = speed::PendingWait::default();
         // Once "done" is written, the rest is the reply and goes straight to the chat.
         let mut replying = false;
         // After a failure or the user's hand, the rest of this reply no longer fits.
@@ -1292,6 +1437,20 @@ impl Run<'_> {
         }
         let _unfinished = Unfinished(self.app);
         loop {
+            if watchdog {
+                if self.stopped() { return Ok(Reply::Stopped); }
+                let ms = progress.elapsed().as_millis() as u64;
+                let decision = speed::silence(ms, first.is_some(), self.metrics.rounds, self.steps, self.metrics.restarts > 0);
+                if decision != speed::Silence::Listen {
+                    self.metrics.timeouts += 1;
+                    self.metrics.timeout_ms += ms;
+                    crate::note(&format!("live: model silent {ms} ms, {} steps, {decision:?}", self.steps));
+                    if decision == speed::Silence::Retry && !self.screen.touched_since(began) {
+                        return Ok(Reply::Retry);
+                    }
+                    return Err(if self.steps == 0 { SLOW } else { "The model stopped responding after a step. Check the screen before continuing." }.into());
+                }
+            }
             if outcome.is_none() && self.stopped() {
                 outcome = Some(Reply::Stopped);
                 skipping = true;
@@ -1299,7 +1458,7 @@ impl Run<'_> {
             }
             let event = match session.from.recv_timeout(Duration::from_millis(60)) {
                 Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) if asked.elapsed() < Duration::from_secs(90) => continue,
+                Err(RecvTimeoutError::Timeout) if watchdog || asked.elapsed() < Duration::from_secs(90) => continue,
                 Err(RecvTimeoutError::Timeout) => return Err(SLOW.into()),
                 Err(RecvTimeoutError::Disconnected) => return Err(session.why()),
             };
@@ -1309,7 +1468,14 @@ impl Run<'_> {
                 match news {
                     News::Turn(id) => turn = id,
                     News::Words(words) => {
-                        first.get_or_insert(asked.elapsed().as_millis());
+                        if words.is_empty() { continue; }
+                        progress = Instant::now();
+                        if first.is_none() {
+                            let ms = asked.elapsed().as_millis();
+                            first = Some(ms);
+                            self.metrics.first_token_ms += ms as u64;
+                            self.metrics.replies += 1;
+                        }
                         if replying {
                             self.send(json!({ "type": "delta", "text": words }));
                         } else {
@@ -1394,7 +1560,23 @@ impl Run<'_> {
                             skipping = true;
                             continue;
                         }
+                        Heard::Do(Line::Wait(ms)) if fast_mac && !keep_waits => {
+                            waits.push(ms);
+                            commands += 1;
+                        }
                         Heard::Do(command) => {
+                            // A wait only separates two commands. Recheck user control
+                            // and page guards after sleeping, before the next action.
+                            let delay = waits.take();
+                            if delay > 0 {
+                                let start = Instant::now();
+                                while let Some(left) = Duration::from_millis(delay).checked_sub(start.elapsed()) {
+                                    if self.stopped() { return Ok(Reply::Stopped); }
+                                    std::thread::sleep(left.min(Duration::from_millis(40)));
+                                }
+                                self.metrics.between_ms += start.elapsed().as_millis() as u64;
+                                if self.stopped() { return Ok(Reply::Stopped); }
+                            }
                             commands += 1;
                             // Showing something takes nothing from the user's hands.
                             let shows = matches!(command, Line::Draw { .. } | Line::Erase | Line::Undo(_) | Line::Cut(..) | Line::Page(..));
@@ -1407,6 +1589,8 @@ impl Run<'_> {
                             } else if !self.carry(&command, picture) {
                                 skipping = true;
                             }
+                            // Local execution and user approval are not model silence.
+                            progress = Instant::now();
                         }
                     }
                     if skipping && !over {
@@ -1421,6 +1605,10 @@ impl Run<'_> {
                 outcome = Some(Reply::Done);
             }
             if over {
+                if waits.finish(self.metrics) && outcome.is_none() {
+                    self.unsettled = true;
+                    self.news.push("Screen checked again automatically. Do not end with wait.".into());
+                }
                 crate::note(&format!(
                     "live: {} first word {} ms, reply {} ms, {commands} commands, {} tokens",
                     if session.model.is_empty() { "default" } else { &session.model },
@@ -1448,14 +1636,38 @@ impl Run<'_> {
             self.news.push("Your drawings were erased, since what they marked may have moved. If they were what was asked for, draw them again and don't click after that".into());
         }
         let before = (matches!(line, Line::Open(_)) && matches!(self.screen, Screen::Mac)).then(local::front_app);
+        let url = matches!(line, Line::Open(name) if name.starts_with("https://"));
+        let old_address = (url && before.is_some() && !self.metrics.legacy && cfg!(target_os = "macos")).then(local::front_address);
+        if cfg!(target_os = "macos") && matches!(self.screen, Screen::Mac) {
+            match line {
+                Line::Open(name) => self.trail.open(name),
+                Line::Tab(_) | Line::Click { right: false, .. } => self.trail.follow(&self.screen.address()),
+                Line::Wait(_) | Line::Move(..) | Line::Scroll(_) => {}
+                _ => self.trail.cancel(),
+            }
+        }
         let outcome = self.screen.carry_out(self.app, line, picture);
+        if outcome.is_err() { self.trail.cancel(); }
         self.unsettled |= matches!(line, Line::Open(_) | Line::Tab(_) | Line::Wait(_)) || matches!(line, Line::Key(k) if k.ends_with("return") || k.ends_with("enter"));
         // An app that was opened isn't there the same instant; what follows is meant for it.
         if let (Some(before), Ok(_)) = (before, &outcome) {
             let since = Instant::now();
-            while local::front_app() == before && since.elapsed() < Duration::from_millis(1200) {
+            while local::front_app() == before && !self.stopped() {
+                if old_address.as_ref().is_some_and(|old| {
+                    let current = local::front_address();
+                    current != *old && matches!(line, Line::Open(name) if current.trim_end_matches('/') == name.trim_end_matches('/'))
+                }) || (!url && !self.metrics.legacy && cfg!(target_os = "macos")
+                    && matches!(line, Line::Open(name) if name.eq_ignore_ascii_case(navigation::app_name(&before)))
+                    && local::front_window_centre().is_some()) {
+                    break;
+                }
+                if since.elapsed() >= Duration::from_millis(1200) {
+                    self.metrics.open_timeout += 1;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(40));
             }
+            self.metrics.open_ms += since.elapsed().as_millis() as u64;
         }
         let (status, detail) = match &outcome {
             Ok(done) => ("done", done.clone()),
@@ -1490,16 +1702,17 @@ pub struct Ended {
     agent: Option<String>,
     did: Vec<String>,
     added: Vec<String>,
+    route: Option<Vec<String>>,
 }
 
 impl Ended {
     fn now() -> Self {
-        Ended { at: now_ms(), agent: None, did: Vec::new(), added: Vec::new() }
+        Ended { at: now_ms(), agent: None, did: Vec::new(), added: Vec::new(), route: None }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &str, conversation: &str, text: &str, before: &str, missed: &str, events: &Channel<Value>) -> Result<Ended, String> {
+fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &str, conversation: &str, text: &str, before: &str, missed: &str, memory: &str, events: &Channel<Value>, metrics: &mut Measures) -> Result<Ended, String> {
     if matches!(screen, Screen::Mac) && !pointer::controller_pointer_permission(false) {
         return Err("George needs the Accessibility permission to use the mouse and keyboard.".into());
     }
@@ -1514,24 +1727,30 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
     if session.tokens > MOST_TOKENS {
         session.fresh_thread()?;
     }
-    let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false };
+    let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false, metrics, trail: navigation::Trail::default() };
     let boot = opened.elapsed().as_millis() as u64;
     let _ = events.send(json!({ "type": "sent", "at": now_ms(), "bootMs": if boot > 50 { Some(boot) } else { None } }));
-    let mut opening = String::new();
-    if session.conversation != conversation {
-        opening.push_str("A new conversation; leave earlier ones aside.\n");
-        if !before.is_empty() {
-            opening.push_str(&format!("Said in it so far, to know what's meant. None of it is a request now:\n{before}\n"));
+    let prompt = |fresh: bool| {
+        let mut opening = String::new();
+        if fresh {
+            opening.push_str("A new conversation; leave earlier ones aside.\n");
+            if !before.is_empty() {
+                opening.push_str(&format!("Said in it so far, to know what's meant. None of it is a request now:\n{before}\n"));
+            }
+        } else if !missed.is_empty() {
+            opening.push_str(&format!("Done by the other agent since, as if by you:\n{missed}\n"));
         }
-        session.conversation = conversation.to_string();
-    } else if !missed.is_empty() {
-        opening.push_str(&format!("Done by the other agent since, as if by you:\n{missed}\n"));
-    }
-    if matches!(screen, Screen::Mac) && ink::count() > 0 {
-        opening.push_str(&format!("{} drawings of yours are still on the screen. Erase them first if they have nothing to do with this.\n", ink::count()));
-    }
-    opening.push_str(&format!("User: {}\n", one_line(text)));
-    let mut last: Vec<u8> = Vec::new();
+        opening.push_str(memory);
+        if matches!(screen, Screen::Mac) && ink::count() > 0 {
+            opening.push_str(&format!("{} drawings of yours are still on the screen. Erase them first if they have nothing to do with this.\n", ink::count()));
+        }
+        opening.push_str(&format!("User: {}\n", one_line(text)));
+        opening
+    };
+    let mut opening = prompt(session.conversation != conversation);
+    session.conversation = conversation.to_string();
+    let mut keep_waits = asks_to_wait(text);
+    let mut last: Option<Sample> = None;
     let mut allowed: Vec<String> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let hebrew = text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
@@ -1540,32 +1759,18 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         if run.stopped() {
             return Ok(Ended::now());
         }
-        if !screen.wait_for_quiet(Duration::from_secs(60)) {
+        let quiet_start = Instant::now();
+        let quiet = screen.wait_for_quiet(Duration::from_secs(60));
+        run.metrics.quiet_ms += quiet_start.elapsed().as_millis() as u64;
+        if run.stopped() { return Ok(Ended::now()); }
+        if !quiet {
             run.send(json!({ "type": "delta", "text": in_their_words("עצרתי, כי יש מישהו ליד המסך. תגיד לי כשאפשר להמשיך.", "I stopped, since someone is using the screen. Ask again when you want me to go on.") }));
             return Ok(Ended::now());
         }
-        let mut picture = screen.picture()?;
-        // Nothing has changed yet after a command: give the app a moment to react.
-        for pause in [150, 250, 400] {
-            if run.news.is_empty() || picture.data != last {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(pause));
-            picture = screen.picture()?;
-        }
-        // Opening something or pressing Return sets a lot in motion: two pictures alike
-        // mean it has come to rest. A film never does, so not for long.
-        if run.unsettled {
-            for _ in 0..3 {
-                let before = std::mem::take(&mut picture.data);
-                std::thread::sleep(Duration::from_millis(110));
-                picture = screen.picture()?;
-                if picture.data == before && picture.data != last {
-                    break;
-                }
-            }
-            run.unsettled = false;
-        }
+        let navigation = std::mem::take(&mut run.unsettled);
+        let reference = last.as_ref().filter(|_| !run.news.is_empty());
+        let (mut picture, mut sample) = run.observer().settled(reference, navigation)?;
+        if run.stopped() { return Ok(Ended::now()); }
         // Before the picture goes anywhere: a page about access or money is shown to the
         // model, and worked in, only if the user agrees.
         let page = screen.address();
@@ -1580,17 +1785,23 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
             }
             allowed.push(host);
             // The screen may have moved on while the question was up.
-            picture = screen.picture()?;
+            (picture, sample) = run.observer().snapshot()?;
         }
         let mut words = std::mem::take(&mut opening);
         for more in desk.added.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default() {
             words.push_str(&format!("User: {}\n", one_line(&more)));
+            keep_waits |= asks_to_wait(&more);
             added.push(more);
         }
         if !run.news.is_empty() {
             words.push_str(&format!("Done since the last picture:\n- {}\n", run.news.join("\n- ")));
-            if picture.data == last {
-                words.push_str("Nothing on the screen has changed since.\n");
+            if last.as_ref().is_some_and(|p| sample.similar(p)) {
+                run.metrics.unchanged += 1;
+                words.push_str(if matches!(sample, Sample::Exact(_)) {
+                    "Nothing on the screen has changed since.\n"
+                } else {
+                    "The screen looks similar. Check for small changes.\n"
+                });
             }
             run.news.clear();
         }
@@ -1600,29 +1811,109 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         } else {
             words.push_str(&format!("{} The picture is {}x{}:", picture.about, picture.size.0, picture.size.1));
         }
+        picture.encode(run.metrics)?;
         let shown = run.steps;
-        match run.look(session, words, &picture)? {
+        match run.look(session, words, &picture, keep_waits)? {
+            Reply::Retry => {
+                // Each Session owns its own pipe and receiver. No delayed line
+                // from the previous model can reach this loop.
+                *session = Session::open(engine, model, effort, desk.instructions)?;
+                session.conversation = conversation.to_string();
+                run.metrics.restarts += 1;
+                if run.stopped() || screen.touched_since(run.started) {
+                    if !run.stopped() {
+                        run.send(json!({ "type": "delta", "text": in_their_words("עצרתי כי חזרת להשתמש במחשב.", "I stopped because you took over.") }));
+                    }
+                    *slot = None;
+                    return Ok(Ended::now());
+                }
+                opening = prompt(true);
+                for more in &added {
+                    opening.push_str(&format!("User: {}\n", one_line(more)));
+                }
+                continue;
+            }
             Reply::Done => {
                 // Something said in the meantime still wants doing.
                 if desk.added.lock().is_ok_and(|a| a.is_empty()) {
-                    return Ok(Ended::now());
+                    let mut ended = Ended::now();
+                    if added.is_empty() && allowed.is_empty() && !run.stopped() && !screen.touched_since(run.started) {
+                        ended.route = run.trail.finish(&page).filter(|steps| steps.last().is_some_and(|last| navigation::visible(last)));
+                    }
+                    ended.at = now_ms();
+                    return Ok(ended);
                 }
                 run.send(json!({ "type": "delta", "text": "\n\n" }));
             }
             Reply::Agent(why) => {
                 // Said in the last moment: it goes along too.
                 added.extend(desk.added.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default());
-                return Ok(Ended { at: now_ms(), agent: Some(why), did: run.did, added });
+                return Ok(Ended { at: now_ms(), agent: Some(why), did: run.did, added, route: None });
             }
-            Reply::Stopped => return Ok(Ended::now()),
+            Reply::Stopped => {
+                *slot = None;
+                return Ok(Ended::now());
+            }
             Reply::Again if run.steps == shown && run.news.is_empty() => run.news.push("You wrote no command. Write one, or done".into()),
             Reply::Again => {}
         }
-        last = picture.data;
+        last = Some(sample);
         // The app has to take the last command in before the next picture is worth taking.
-        std::thread::sleep(Duration::from_millis(120));
+        if run.metrics.legacy || !cfg!(target_os = "macos") || matches!(screen, Screen::Phone(_)) {
+            run.observer().pause(120);
+        }
     }
     run.send(json!({ "type": "delta", "text": in_their_words("זה לוקח יותר צעדים ממה שצריך, אז עצרתי.", "This is taking more steps than it should, so I stopped.") }));
+    Ok(Ended::now())
+}
+
+/// Executes while the same desktop lock and stop controls as Live are active.
+/// An unverified step ends the shortcut. Never repeat it via a second executor.
+fn replay(screen: &Screen, steps: &[String], events: &Channel<Value>, text: &str, open: impl Fn(&str) -> Result<(), String>) -> Result<Ended, String> {
+    if !cfg!(target_os = "macos") || !matches!(screen, Screen::Mac) || !(1..=5).contains(&steps.len())
+        || !steps.iter().all(|s| navigation::allowed(s)) || !pointer::controller_pointer_permission(false) {
+        return Err("This shortcut is unavailable.".into());
+    }
+    let start = now_ms();
+    let send = |mut event: Value| {
+        event["at"] = json!(now_ms());
+        let _ = events.send(event);
+    };
+    send(json!({"type":"sent"}));
+    let check = || {
+        if screen.desk().stop.load(SeqCst) || screen.stopped_since(start) || screen.touched_since(start) {
+            return Err("Shortcut interrupted.".to_string());
+        }
+        if act::is_guarded(&screen.address()) || local::typing_is_secret() {
+            return Err("Shortcut stopped at a protected screen.".to_string());
+        }
+        private_apps().map(|_| ())
+    };
+    for (i, target) in steps.iter().enumerate() {
+        check()?;
+        let id = format!("shortcut-{start}-{i}");
+        let report = |status: &str| send(json!({"type":"tool","id":id,"name":"Open","detail":target,"status":status}));
+        report("running");
+        let result = (|| {
+            if !navigation::visible(target) {
+                check()?;
+                open(target)?;
+            }
+            let began = Instant::now();
+            loop {
+                check()?;
+                if navigation::visible(target) { return Ok(()); }
+                if began.elapsed() >= Duration::from_millis(2500) {
+                    return Err("Stopped because the shortcut destination couldn't be verified.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        })();
+        report(if result.is_ok() { "done" } else { "error" });
+        result?;
+    }
+    let done = if text.chars().any(|c| ('א'..='ת').contains(&c)) { "הגעתי ליעד." } else { "Reached the destination." };
+    send(json!({"type":"delta","text":done}));
     Ok(Ended::now())
 }
 
@@ -1630,7 +1921,7 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
 /// sends. `phone` is the device whose screen it is; without it, the Mac's.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn live_run(app: AppHandle, engine: String, model: String, effort: Option<String>, id: String, conversation: String, text: String, before: String, missed: String, phone: Option<String>, events: Channel<Value>) -> Result<Ended, String> {
+pub async fn live_run(app: AppHandle, engine: String, model: String, effort: Option<String>, id: String, conversation: String, text: String, before: String, missed: String, memory: Option<String>, phone: Option<String>, shortcut: Option<Vec<String>>, events: Channel<Value>) -> Result<Ended, String> {
     let screen = match phone {
         Some(device) => Screen::Phone(phone::link(&device).ok_or("The phone isn't connected.")?),
         None => Screen::Mac,
@@ -1648,7 +1939,19 @@ pub async fn live_run(app: AppHandle, engine: String, model: String, effort: Opt
         if let Ok(mut added) = desk.added.lock() {
             added.clear();
         }
-        let ended = run(&app, &screen, Engine::named(&engine), &model, effort.as_deref().unwrap_or_default(), &conversation, &text, &before, &missed, &events);
+        let mut metrics = Measures { legacy: std::env::var_os("GEORGE_LEGACY_SCREEN").is_some(), ..Default::default() };
+        if let Some(steps) = shortcut {
+            let began = Instant::now();
+            let result = replay(&screen, &steps, &events, &text, navigation::open);
+            if result.is_ok() {
+                metrics.shortcut_verified_us = Some(began.elapsed().as_micros() as u64);
+            }
+            let _ = events.send(json!({ "type": "performance", "screen": metrics }));
+            if let Ok(mut running) = desk.running.lock() { *running = None; }
+            return result;
+        }
+        let ended = run(&app, &screen, Engine::named(&engine), &model, effort.as_deref().unwrap_or_default(), &conversation, &text, &before, &missed, memory.as_deref().unwrap_or_default(), &events, &mut metrics);
+        let _ = events.send(json!({ "type": "performance", "screen": metrics }));
         if let Err(e) = &ended {
             crate::note(&format!("live: {e}"));
             // Whatever state it was left in, the next request starts clean.
@@ -1881,7 +2184,7 @@ mod tests {
     #[test]
     fn a_point_in_the_picture_is_a_point_on_its_screen() {
         // A second screen to the left, shown at half its size.
-        let picture = Picture { data: vec![], origin: (-2000.0, 100.0), points: (2000.0, 1000.0), size: (1000.0, 500.0), about: String::new() };
+        let picture = Picture { #[cfg(target_os = "macos")] raw: None, data: vec![], origin: (-2000.0, 100.0), points: (2000.0, 1000.0), size: (1000.0, 500.0), about: String::new() };
         assert_eq!(picture.to_screen(500.0, 250.0), Some((-1000.0, 600.0)));
         assert_eq!(picture.to_screen(1001.0, 10.0), None);
     }
@@ -1903,7 +2206,7 @@ mod tests {
         for file in std::fs::read_dir(std::env::var("GEORGE_PICTURES").unwrap()).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "png")) {
             let name = file.file_stem().unwrap().to_string_lossy().into_owned();
             let asked = Instant::now();
-            let picture = Picture { data: std::fs::read(&file).unwrap(), origin: (0.0, 0.0), points: (1512.0, 982.0), size: (1512.0, 982.0), about: String::new() };
+            let picture = Picture { #[cfg(target_os = "macos")] raw: None, data: std::fs::read(&file).unwrap(), origin: (0.0, 0.0), points: (1512.0, 982.0), size: (1512.0, 982.0), about: String::new() };
             let scale = if session.thousandths { "X and Y run from 0 to 1000 across and down the picture:" } else { "The picture is 1512x982:" };
             let ask = std::env::var("GEORGE_TRY_ASK").unwrap_or_else(|_| format!("click {}", name.split('_').next().unwrap()));
             let id = session.show(&format!("User: {ask}\nIn front: \"Mail\". {scale}"), &picture).unwrap();
@@ -1925,3 +2228,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "live_benchmarks.rs"]
+mod benchmarks;

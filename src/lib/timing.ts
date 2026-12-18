@@ -17,6 +17,12 @@ export interface Speech {
   textAt?: number;
   /** The transcript was already under way from a pause before the key was let go. */
   early?: boolean;
+  /** Hands-free: detector silence and the wall time of the final audio event. */
+  quietMs?: number;
+  endAt?: number;
+  transcriptMs?: number;
+  short?: boolean;
+  pauseReason?: string;
 }
 
 interface Step {
@@ -31,8 +37,9 @@ export interface Meta {
   harness: string;
   model: string;
   effort: string;
-  /** live: done by looking at the screen · agent: by the harness. */
+  /** live: screen loop · agent: harness · shortcut: verified local navigation. */
   finding: string;
+  device?: "computer" | "phone";
   spoken: boolean;
   /** Characters in the message, and how many messages came before it. */
   chars: number;
@@ -63,6 +70,7 @@ export interface Request {
   /** The answers it writes, to know its voice from another's. */
   answers: Set<string>;
   written?: boolean;
+  screen?: Record<string, number | boolean>;
 }
 
 /** Requests not yet written down. */
@@ -133,6 +141,16 @@ function covered(steps: { from: number; to: number }[]): number {
   return total;
 }
 
+function handsTiming(speech: Speech | undefined, end: number) {
+  if (speech?.endAt === undefined || speech.quietMs === undefined) return {};
+  return {
+    silence: speech.quietMs,
+    whisper: speech.transcriptMs,
+    // Estimate from the last voiced frame, not from an adjustable pause threshold.
+    afterSpeech: end - speech.endAt + speech.quietMs,
+  };
+}
+
 /** The line that's written. Times count from when the user began to wait: the key let
  *  go, or the message sent. With a head start, some come out negative: done before
  *  the user had finished talking. */
@@ -149,9 +167,13 @@ export function summary(r: Request): Record<string, unknown> {
     build: __BUILD__,
     kind: "agent",
     ...r.meta,
+    screen: r.screen,
+    short: r.speech?.short,
+    pauseReason: r.speech?.pauseReason,
     headStart,
     end: r.end,
     ms: {
+      ...handsTiming(r.speech, overAt),
       talking: r.speech?.upAt && r.speech.upAt - r.speech.downAt,
       transcribe: r.speech?.upAt && r.speech.textAt && r.speech.textAt - r.speech.upAt,
       toAgent: r.sentAt && r.sentAt - ready,
@@ -190,12 +212,16 @@ export function noteLocal(action: LocalAction, startedAt: number, ok: boolean, s
     time: new Date(zero).toISOString(),
     build: __BUILD__,
     kind: "local",
+    device: "computer",
+    short: speech?.short,
+    pauseReason: speech?.pauseReason,
     spoken: !!speech,
     action: action.kind,
     // What it tried to open or press. Not what was typed: that's the user's own words.
     detail: "name" in action ? action.name : undefined,
     end: ok ? "done" : "error",
     ms: {
+      ...handsTiming(speech, now),
       talking: speech?.upAt && speech.upAt - speech.downAt,
       transcribe: speech?.upAt && speech.textAt && speech.textAt - speech.upAt,
       act: now - startedAt,

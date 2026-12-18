@@ -23,7 +23,7 @@ agent WHY          the request isn't work on the screen (files, code, long resea
 Rules:
 - X,Y are pixels in the latest picture. Aim for the middle of the thing.
 - Write every command you're sure of from this picture, then stop. You get a new picture after they're done. Don't click something that isn't visible yet.
-- Never end a reply with wait, or write it alone: the next picture is taken once things have settled.
+- After open, tab, click or Return, stop immediately if you need a new picture. The screen is checked automatically. Never end with wait or write it alone.
 - done goes in a reply of its own, after a picture that shows the request is finished. Say only what that picture shows; never guess a result or say something opened when you haven't seen it. If the wrong thing opened, say so or put it right.
 - move is only for showing something that appears on hover. It never replaces looking: if you aren't sure yet, just do the next useful thing.
 - Draw when the user asks to be shown something, to mark, circle, point at or write on the screen, or when showing is the answer. Drawings change nothing in the app: to draw or write in a document or a drawing program, use it as a person would.

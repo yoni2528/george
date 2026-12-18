@@ -165,6 +165,10 @@ fn the_one_app(said: &str, apps: Vec<(String, String)>) -> Option<(String, Strin
     fits.next().is_none().then_some(first)
 }
 
+pub fn open_exact(name: &str) -> bool {
+    os::open_app(name)
+}
+
 /// Open an app, a well-known folder or a web address by name. Fails for a name macOS doesn't know,
 /// which is the caller's cue to hand the request to an agent instead.
 pub fn open_named(name: &str, with: &str) -> Result<String, String> {

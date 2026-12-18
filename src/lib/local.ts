@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "../i18n";
 import { create } from "zustand";
+import { differsFromLocal, explicitFact, memoryCommand, observe, remember } from "./memory";
+import { shortcutRequest } from "./navigation";
 import { noteLocal, type Speech } from "./timing";
 
 /** One of the things George does itself, with no model: see `local.rs`. */
@@ -41,7 +43,15 @@ const APPS: Record<string, string> = {
   "גוגל קרום": "Google Chrome",
   "google chrome": "Google Chrome",
   גוגל: "Google Chrome",
+  "גוגל חום": "Google Chrome",
   קלוד: "Claude",
+  claude: "Claude",
+  "קלוד נסט 2": "ClaudeNest2",
+  "cloudnest 2": "ClaudeNest2",
+  "claudenest 2": "ClaudeNest2",
+  claudenest2: "ClaudeNest2",
+  safari: "Safari",
+  calculator: "Calculator",
   "צ אט gpt": "ChatGPT",
   "צאט gpt": "ChatGPT",
   "צ אט ג יפיטי": "ChatGPT",
@@ -139,6 +149,7 @@ export function plain(text: string): string {
   let t = text
     .trim()
     .toLowerCase()
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/[.,!?;:"'“”״׳]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -153,6 +164,10 @@ export function matchLocal(said: string, frontApp: string): LocalAction | null {
   const t = plain(said);
   if (!t) return null;
   let m: RegExpMatchArray | null;
+
+  if ((m = t.match(/^(?:תגלול|גלול|לגלול|תגללי|גללי) (?:קצת|טיפה) (למעלה|למטה)$/))) {
+    return { kind: "scroll", lines: m[1] === "למעלה" ? NUDGE : -NUDGE };
+  }
 
   if ((m = t.match(/^(?:scroll|תגלול|גלול|לגלול|תגללי|גללי|תרד|תעלה)\s*(down|up|למטה|למעלה)?(?:\s+(a bit|a little|קצת|טיפה))?(?:\s+(\d{1,3}))?$/))) {
     const verbUp = /תעלה/.test(t);
@@ -223,6 +238,16 @@ export function matchLocal(said: string, frontApp: string): LocalAction | null {
     return null;
   }
 
+  // Only a complete, known app name may turn a spoken return into an open.
+  if ((m = t.match(/^(?:(?:תחזורו?|תחזרו|חזור|תעבור|עבור) (?:אל |ל)|נפתח (?:את )?)(?:ה)?(?:אפליקציה של )?(.+)$/))) {
+    const app = APPS[m[1]];
+    if (typeof app === "string" && app !== "Terminal") return { kind: "open", name: app };
+  }
+  if ((m = t.match(/^(?:פתח|תפתח|לפתוח) (?:את )?ה?אפ(?:לי|רי)קציה של (.+)$/))) {
+    const app = m[1] === "cloud" ? "Claude" : APPS[m[1]];
+    if (typeof app === "string") return { kind: "open", name: app };
+  }
+
   if ((m = t.match(/^(?:open|launch|start|פתח|תפתח|תפתחי|פתחי|לפתוח|הפעל|תפעיל)\s+(?:רגע\s+)?(?:את\s+)?(.+)$/))) {
     const asked = m[1].replace(/^the\s+/, "").replace(/\s+(app|folder|אפליקציה|תיקייה)$/, "").replace(/^(אפליקציית|תיקיית)\s+/, "");
     // A short name only: "open the last email from Dana" is a job for the agent.
@@ -244,6 +269,16 @@ export function matchLocal(said: string, frontApp: string): LocalAction | null {
   return null;
 }
 
+/** Only low-risk, complete phrases can shorten a hands-free pause. Never
+ *  interpret a partial name, URL, dictation, key or control as a fast end. */
+export function shortCommand(text: string): boolean {
+  if (plain(text).split(/\s+/).length > 6) return false;
+  const action = matchLocal(text, "");
+  if (action?.kind === "scroll") return /^(scroll|תגלול|גלול|לגלול|תגללי|גללי|תרד|תעלה)/.test(plain(text));
+  return action?.kind === "open" && !action.with && action.name !== "Terminal"
+    && (Object.values(APPS).includes(action.name) || (action.name === SITES.youtube && !text.split(/\s+/).some((word) => ADDRESS.test(word.replace(/[.,!?]+$/, "")))));
+}
+
 /** Actions that act on whichever app has the keyboard and pointer. With George's own
  *  window in front they'd land on George, so they wait for another app. */
 function needsAnotherApp(action: LocalAction): boolean {
@@ -257,7 +292,20 @@ function needsAnotherApp(action: LocalAction): boolean {
  * that was George itself. `speech` is when it was said, if it was, for the timings.
  */
 export async function tryLocal(said: string, frontApp: string, speech?: Speech): Promise<boolean> {
+  if (shortcutRequest(said) !== undefined) return false;
+  if (memoryCommand(said)) {
+    const { useStore } = await import("../store");
+    useStore.setState({ settingsOpen: true, settingsAt: "Memory" });
+    await invoke("show_window");
+    return true;
+  }
+  const fact = explicitFact(said);
+  if (fact) {
+    flash(t(await remember(fact)));
+    return true;
+  }
   const action = matchLocal(said, frontApp);
+  if (action?.kind === "open" && differsFromLocal(said, action.name)) return false;
   if (!action) return false;
   if (needsAnotherApp(action) && !frontApp) return false;
   const startedAt = Date.now();
@@ -265,6 +313,7 @@ export async function tryLocal(said: string, frontApp: string, speech?: Speech):
     const done = await invoke<string>("local_run", { action });
     if (action.kind === "scroll") lastScroll = { lines: action.lines, at: Date.now() };
     noteLocal(action, startedAt, true, speech);
+    observe(said, action.kind === "open" && !action.with ? action.name : undefined);
     flash(t(done));
     return true;
   } catch (e) {

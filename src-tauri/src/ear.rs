@@ -24,6 +24,17 @@ const PAUSE_MS: u32 = 320;
 /// And this much is the end. In a conversation people stop to think.
 const END_ASLEEP_MS: u32 = 450;
 const END_AWAKE_MS: u32 = 850;
+// A complete, reversible local command during an active conversation. The
+// transcript can shorten only its first pause, never a correction or a new id.
+const SHORT_END_MS: u32 = 640;
+static SHORT_ID: AtomicU64 = AtomicU64::new(0);
+
+#[tauri::command]
+pub fn ear_short_command(id: u64) {
+    if std::env::var_os("GEORGE_LEGACY_EAR").is_none() {
+        SHORT_ID.store(id, SeqCst);
+    }
+}
 /// Less talking than this is a cough or a door.
 const LEAST_MS: u32 = 180;
 /// Asleep, only the start matters: that's where the name is.
@@ -46,7 +57,7 @@ enum News {
     /// It went on after all.
     More(u64),
     /// Over. The sound comes along only if it isn't what the last pause had.
-    End(u64, Option<Vec<i16>>),
+    End(u64, Option<Vec<i16>>, u32, bool),
     /// It wasn't speech.
     Nothing(u64),
 }
@@ -58,6 +69,7 @@ struct Utterance {
     quiet_ms: u32,
     peak: f32,
     paused: bool,
+    resumed: bool,
 }
 
 /// Cuts a stream of sound into utterances. Rooms and microphones differ a great deal in
@@ -112,7 +124,7 @@ impl Cutter {
             if self.recent.iter().filter(|l| **l).count() >= 5 {
                 let id = self.next;
                 self.next += 1;
-                self.now = Some(Utterance { id, samples: self.before.drain(..).collect(), loud_ms: 5 * FRAME_MS, quiet_ms: 0, peak: level, paused: false });
+                self.now = Some(Utterance { id, samples: self.before.drain(..).collect(), loud_ms: 5 * FRAME_MS, quiet_ms: 0, peak: level, paused: false, resumed: false });
                 news.push(News::Start(id));
             }
             return;
@@ -123,6 +135,7 @@ impl Cutter {
             now.loud_ms += FRAME_MS;
             now.quiet_ms = 0;
             if std::mem::take(&mut now.paused) {
+                now.resumed = true;
                 news.push(News::More(now.id));
             }
         } else {
@@ -133,10 +146,11 @@ impl Cutter {
             now.paused = true;
             news.push(News::Pause(now.id, now.samples.clone()));
         }
-        let over = now.quiet_ms >= if awake { END_AWAKE_MS } else { END_ASLEEP_MS };
+        let short = awake && now.paused && !now.resumed && now.id == SHORT_ID.load(SeqCst);
+        let over = now.quiet_ms >= if short { SHORT_END_MS } else if awake { END_AWAKE_MS } else { END_ASLEEP_MS };
         if over || now.samples.len() >= if awake { MOST_AWAKE } else { MOST_ASLEEP } {
             if let Some(done) = self.now.take() {
-                news.push(if !spoke { News::Nothing(done.id) } else { News::End(done.id, (!done.paused).then_some(done.samples)) });
+                news.push(if !spoke { News::Nothing(done.id) } else { News::End(done.id, (!done.paused).then_some(done.samples), done.quiet_ms, short && over && done.quiet_ms < END_AWAKE_MS) });
             }
             self.recent.clear();
         }
@@ -236,7 +250,7 @@ fn listen(app: &AppHandle, turn: u64, first: &mut u64) -> Result<(), String> {
                         News::Start(id) => app.emit_to("main", "ear:start", json!({ "id": id })),
                         News::Pause(id, samples) => app.emit_to("main", "ear:pause", json!({ "id": id, "wav": wav(samples) })),
                         News::More(id) => app.emit_to("main", "ear:more", json!({ "id": id })),
-                        News::End(id, samples) => app.emit_to("main", "ear:end", json!({ "id": id, "wav": samples.as_deref().map(wav) })),
+                        News::End(id, samples, quiet, short) => app.emit_to("main", "ear:end", json!({ "id": id, "quiet": quiet, "short": short, "wav": samples.as_deref().map(wav) })),
                         News::Nothing(id) => app.emit_to("main", "ear:nothing", json!({ "id": id })),
                     };
                 }
@@ -277,7 +291,7 @@ mod tests {
 
     /// The kinds of news, in order.
     fn kinds(news: &[News]) -> String {
-        news.iter().map(|n| match n { News::Start(_) => 'S', News::Pause(..) => 'P', News::More(_) => 'M', News::End(_, Some(_)) => 'E', News::End(_, None) => 'e', News::Nothing(_) => 'n' }).collect()
+        news.iter().map(|n| match n { News::Start(_) => 'S', News::Pause(..) => 'P', News::More(_) => 'M', News::End(_, Some(_), ..) => 'E', News::End(_, None, ..) => 'e', News::Nothing(_) => 'n' }).collect()
     }
 
     #[test]
@@ -296,6 +310,27 @@ mod tests {
         let sound = [tone(1500, 0.001), tone(600, 0.1), tone(600, 0.001), tone(600, 0.1), tone(1200, 0.001)].concat();
         assert_eq!(kinds(&Cutter::new(1).push(&sound, true)), "SPMPe");
         assert_eq!(kinds(&Cutter::new(1).push(&sound, false)), "SPeSPe");
+    }
+
+    #[test]
+    fn fast_end_is_only_for_the_same_uninterrupted_command() {
+        let id = 991100;
+        let mut cutter = Cutter::new(id);
+        let voice = tone(600, 0.1);
+        let first = [voice.clone(), tone(320, 0.001)].concat();
+        assert_eq!(kinds(&cutter.push(&first, true)), "SP");
+        SHORT_ID.store(id, SeqCst);
+        let end = cutter.push(&tone(320, 0.001), true);
+        assert!(matches!(&end[..], [News::End(_, None, 640, true)]));
+        let mut resumed = Cutter::new(id);
+        let correction = [voice.clone(), tone(600, 0.001), voice.clone(), tone(900, 0.001)].concat();
+        let news = resumed.push(&correction, true);
+        assert_eq!(kinds(&news), "SPMPe");
+        assert!(matches!(news.last(), Some(News::End(_, None, 860, false))));
+        let baseline = cutter.push(&[voice, tone(900, 0.001)].concat(), true);
+        assert!(matches!(baseline.last(), Some(News::End(_, None, 860, false))));
+        println!("audio frames: normal 860 ms, short 640 ms, corrected 860 ms");
+        SHORT_ID.store(0, SeqCst);
     }
 
     #[test]
@@ -333,7 +368,7 @@ mod tests {
                     let mut out = hound::WavWriter::create(format!("{}.{id}.wav", std::env::var("EAR_WAV").unwrap()), wav.spec()).unwrap();
                     s.iter().for_each(|s| out.write_sample(*s).unwrap());
                 }
-                News::End(id, s) => println!("end {id} {:?}", s.map(|s| s.len() / 16)),
+                News::End(id, s, ..) => println!("end {id} {:?}", s.map(|s| s.len() / 16)),
                 other => println!("{other:?}"),
             }
         }
