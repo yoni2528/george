@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
-import { useStore } from "../store";
+import { modelReady, useStore } from "../store";
+import { t } from "../i18n";
 import type { Speech } from "./timing";
 
 /** What the user was looking at when they began to speak. */
@@ -55,7 +56,7 @@ export function transcribeNow(audio: string): Promise<string> {
   const { stt, sttModel, language, geminiKey } = useStore.getState().settings;
   // The Hebrew model has nothing to detect: telling it so skips a pass over the audio.
   const spoken = language === "auto" && stt === "local" && sttModel === "hebrew" ? "he" : language;
-  return invoke<string>("transcribe", { engine: stt, audioB64: audio, language: spoken, apiKey: geminiKey });
+  return invoke<string>("transcribe", { engine: stt, audioB64: audio, language: spoken, apiKey: geminiKey, model: sttModel });
 }
 
 /** While recording, notice a pause after speech and start on the transcript then. */
@@ -140,13 +141,18 @@ export const useVoice = create<VoiceState>(() => ({ mic: "idle", speaking: null,
 
 /** Whether there's a way to transcribe set up. */
 export function canListen(): boolean {
-  const { stt, geminiKey, sttModel } = useStore.getState().settings;
+  const { stt, geminiKey } = useStore.getState().settings;
   if (stt === "gemini") return !!geminiKey.trim();
-  if (stt === "local") {
-    const machine = useStore.getState().machine;
-    return !!machine?.whisper_server && !!machine.models.find((m) => m.id === sttModel)?.downloaded;
-  }
+  if (stt === "local") return modelReady(useStore.getState());
   return false;
+}
+
+/** What's missing when `canListen` says no, in words for the bar. */
+export function whyNotListening(): string {
+  const { stt } = useStore.getState().settings;
+  if (stt === "off") return t("Listening is off. Turn it on in Settings, Listening.");
+  if (stt === "gemini") return t("Listening needs a Gemini API key. Add one in Settings, Listening.");
+  return t("Listening isn't ready yet: its model is missing. Finish it in Settings, Listening.");
 }
 
 /** Load the local model ahead of time, so the first words don't wait for it. */

@@ -161,8 +161,8 @@ export const SETTINGS: Record<string, string> = {
   "Missing": "חסר",
   "Not signed in": "לא מחובר",
   "Detected": "נמצא",
-  "Run this in Terminal and sign in, then check again:": "יש להריץ את זה ב-Terminal ולהתחבר, ואז לבדוק שוב:",
-  "Install it from Terminal, sign in, then check again:": "יש להתקין מ-Terminal, להתחבר, ואז לבדוק שוב:",
+  "Run this in {terminal} and sign in, then check again:": "יש להריץ את זה ב-{terminal} ולהתחבר, ואז לבדוק שוב:",
+  "Install it from {terminal}, sign in, then check again:": "יש להתקין מ-{terminal}, להתחבר, ואז לבדוק שוב:",
   "OpenCode can use an API key from any of these. A key saved here is the same one that company's own agent uses.":
     "OpenCode יכול להשתמש במפתח API מכל אחת מאלה. מפתח שנשמר כאן הוא אותו מפתח שבו משתמש הסוכן של אותה חברה.",
   "Check again": "בדיקה חוזרת",
@@ -206,6 +206,10 @@ export const SETTINGS: Record<string, string> = {
     "המיקרופון נשאר פתוח, ו-{system} מציג זאת. מה שנשמע מתומלל ב-{computer} הזה, וכל מה שלא מיועד לג׳ורג׳ נשכח מיד. ברגע שהוא ער, כל מה שהוא שומע הוא בקשה, מכל מי שבחדר. אוזניות מונעות ממנו לשמוע את עצמו. מקש הדיבור ממשיך לעבוד.",
   "On this {computer}": "ב-{computer} הזה",
   "Whisper runs locally. Private, free, and works offline.": "Whisper רץ מקומית. פרטי, חינמי ועובד בלי אינטרנט.",
+  "Runs on this PC. Private, free, and works offline.": "רץ ב־PC הזה. פרטי, חינמי ועובד בלי אינטרנט.",
+  "Whisper's models are slow on a PC: a sentence can take half a minute. Zipformer is the one that keeps up.":
+    "המודלים של Whisper איטיים ב־PC: משפט אחד יכול לקחת חצי דקה. Zipformer הוא זה שעומד בקצב.",
+  "Hebrew, by Yakov Kolani and ivrit.ai. Small, and answers at once on any PC.": "עברית, מאת Yakov Kolani ו־ivrit.ai. קטן, ועונה מיד בכל PC.",
   "Local transcription runs on whisper.cpp, which isn't installed yet.": "התמלול המקומי רץ על whisper.cpp, שעדיין לא מותקן.",
   "It installs with Homebrew, which is missing too: get it from brew.sh first.": "הוא מותקן עם Homebrew, שגם הוא חסר: יש להתקין אותו קודם מ-brew.sh.",
   "Install {tool}": "התקנת {tool}",

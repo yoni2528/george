@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import ts from "typescript";
 const require = createRequire(import.meta.url);
-const modules = { "@tauri-apps/api/core": {}, "../i18n": {} };
+const modules = { "@tauri-apps/api/core": {}, "../i18n": {}, "./system": { WINDOWS: false } };
 for (const file of ["navigation", "timing", "memory", "local"]) {
   const source = readFileSync(new URL(`../src/lib/${file}.ts`, import.meta.url), "utf8");
   const js = ts.transpile(source, { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS });

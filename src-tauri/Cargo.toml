@@ -77,6 +77,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# Speech to text George runs in itself: a PC has no Metal for whisper.cpp to lean on, and a
+# streaming model this small keeps up on an ordinary processor. Its libraries come already
+# built, and are linked in, so there is nothing more to install.
+sherpa-onnx = "2.0.4"
 
 [profile.release]
 codegen-units = 1

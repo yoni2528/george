@@ -176,6 +176,8 @@ pub struct ModelInfo {
     note: &'static str,
     bytes: u64,
     downloaded: bool,
+    /// George runs it in itself: it needs no whisper.cpp.
+    own: bool,
 }
 
 /// A model an agent can run on, and the effort levels it takes.
@@ -318,7 +320,7 @@ fn look() -> Machine {
         homebrew: cfg!(windows) || find_tool("brew").is_some(),
         models: MODELS
             .iter()
-            .map(|m| ModelInfo { id: m.id, name: m.name, note: m.note, bytes: m.bytes, downloaded: has_model(m.id) })
+            .map(|m| ModelInfo { id: m.id, name: m.name, note: m.note, bytes: m.bytes, downloaded: has_model(m.id), own: m.own() })
             .collect(),
         voices: system_voices(),
         agent_desktop: find_tool("agent-desktop").map(|p| version(&p)).unwrap_or_default(),

@@ -463,7 +463,7 @@ async fn greet(stream: TcpStream, from_here: bool) -> Option<(Socket, Seals, Pai
     let mut socket = tokio_tungstenite::accept_hdr_async_with_config(stream, no_browsers, Some(limits)).await.ok()?;
     let first = hear(&mut socket).await?;
     if first["t"] != "hello" || first["v"].as_u64() != Some(2) {
-        tell(&mut socket, json!({ "t": "refused", "why": "The George app on the phone and on the Mac don't match. Update both." })).await;
+        tell(&mut socket, json!({ "t": "refused", "why": crate::sys::worded("The George app on the phone and on the Mac don't match. Update both.") })).await;
         let _ = socket.close(None).await;
         return None;
     }
@@ -479,7 +479,7 @@ async fn greet(stream: TcpStream, from_here: bool) -> Option<(Socket, Seals, Pai
         _ => Vec::new(),
     };
     if key.is_empty() {
-        let no = if pairing { json!({ "t": "refused", "why": SPENT }) } else { json!({ "t": "unpaired" }) };
+        let no = if pairing { json!({ "t": "refused", "why": crate::sys::worded(SPENT) }) } else { json!({ "t": "unpaired" }) };
         tell(&mut socket, no).await;
         let _ = socket.close(None).await;
         return None;
@@ -521,7 +521,7 @@ const SPENT: &str = "That code isn't right, or it has expired. Show a new one on
 fn take_in(code: &[u8], name: &str) -> Result<Paired, String> {
     let mut slot = PAIRING.lock().map_err(|e| e.to_string())?;
     if !slot.as_ref().is_some_and(|p| p.code.as_bytes() == code && p.until > now_ms()) {
-        return Err(SPENT.into());
+        return Err(crate::sys::worded(SPENT));
     }
     *slot = None;
     let device: String = random(8)?.iter().map(|b| format!("{b:02x}")).collect();
@@ -759,7 +759,7 @@ pub fn new_code() -> Result<(String, u64), String> {
 pub fn phone_invite() -> Result<Invitation, String> {
     let hosts = addresses();
     if hosts.is_empty() {
-        return Err("This Mac isn't on a network. Connect it to the Wi-Fi your phone is on, or to Tailscale, then try again.".into());
+        return Err(crate::sys::worded("This Mac isn't on a network. Connect it to the Wi-Fi your phone is on, or to Tailscale, then try again."));
     }
     let (code, until) = new_code()?;
     let all: Vec<String> = hosts.iter().map(|ip| ip.to_string()).collect();

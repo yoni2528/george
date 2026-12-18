@@ -70,6 +70,8 @@ export interface ModelInfo {
   note: string;
   bytes: number;
   downloaded: boolean;
+  /** George runs it in itself: it needs no whisper.cpp. */
+  own: boolean;
 }
 
 export interface AgentModel {

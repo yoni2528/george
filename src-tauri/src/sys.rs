@@ -108,6 +108,16 @@ pub fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// A message as it reads on this computer. They're written for a Mac; on a PC the same
+/// one says PC, and PowerShell where a Mac has Terminal.
+pub fn worded(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace("this Mac", "this PC").replace("the Mac", "the PC").replace("Terminal", "PowerShell")
+    } else {
+        text.to_string()
+    }
+}
+
 /// What the user calls this computer.
 pub fn computer_name() -> String {
     #[cfg(target_os = "macos")]

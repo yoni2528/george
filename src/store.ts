@@ -257,6 +257,13 @@ export function usesLive(s: Pick<State, "machine" | "offers" | "settings">): boo
 }
 
 /** The harnesses on this Mac that can answer. */
+/** Whether the model that's picked can write speech down on this computer now: all of it
+ *  is here, and so is whisper.cpp when it's one of Whisper's. */
+export function modelReady(s: Pick<State, "machine" | "settings">): boolean {
+  const model = s.machine?.models.find((m) => m.id === s.settings.sttModel);
+  return !!model?.downloaded && (model.own || !!s.machine?.whisper_server);
+}
+
 export function installedHarnesses(machine: Machine | null): HarnessId[] {
   return (machine?.harnesses ?? []).filter((h) => h.installed).map((h) => h.id);
 }

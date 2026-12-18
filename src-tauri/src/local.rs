@@ -34,9 +34,14 @@ fn key_code(name: &str) -> Option<u16> {
         "return" | "enter" => 36, "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42, "," => 43,
         "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48, "space" => 49, "`" => 50,
         "delete" | "backspace" => 51, "escape" | "esc" => 53, "left" => 123, "right" => 124, "down" => 125,
-        "up" => 126, "home" => 115, "end" => 119, "pageup" => 116, "pagedown" => 121, "forwarddelete" | "forward-delete" | "del" => 117,
+        "up" => 126, "home" => 115, "end" => 119, "pageup" | "pgup" => 116, "pagedown" | "pgdn" => 121, "forwarddelete" | "forward-delete" | "del" => 117,
         "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100, "f9" => 101,
         "f10" => 109, "f11" => 103, "f12" => 111,
+        "f13" => 105, "f14" => 107, "f15" => 113, "f16" => 106, "f17" => 64, "f18" => 79, "f19" => 80, "f20" => 90,
+        "insert" | "ins" => 114, "capslock" => 57, "menu" | "apps" => 110,
+        // A PC's own, which a Mac's keyboard has no code for: George's numbers for them.
+        #[cfg(windows)]
+        "printscreen" | "prtsc" | "prtscn" => 200,
         _ => return None,
     })
 }
@@ -90,6 +95,16 @@ pub fn parse_combo(combo: &str) -> Option<(u64, u16)> {
             return None;
         }
     }
+    // On a PC two of them do something by themselves: Win opens Start, and Alt goes to
+    // the menus.
+    #[cfg(windows)]
+    if key.is_none() {
+        return match flags {
+            0x10_0000 => Some((0, 201)),
+            0x8_0000 => Some((0, 202)),
+            _ => None,
+        };
+    }
     key.map(|key| (flags, key))
 }
 
@@ -140,6 +155,10 @@ pub fn front_context() -> FrontContext {
 fn folder(name: &str) -> Option<String> {
     let home = home_dir();
     Some(match name {
+        // By the names Windows itself finds them by, wherever they've been moved to.
+        "downloads" | "הורדות" if cfg!(windows) => "shell:Downloads".to_string(),
+        "documents" | "מסמכים" if cfg!(windows) => "shell:Personal".to_string(),
+        "desktop" | "שולחן העבודה" if cfg!(windows) => "shell:Desktop".to_string(),
         "downloads" | "הורדות" => format!("{home}/Downloads"),
         "documents" | "מסמכים" => format!("{home}/Documents"),
         "desktop" | "שולחן העבודה" => format!("{home}/Desktop"),
@@ -209,6 +228,7 @@ fn press_control(app: &str, name: &str) -> Result<String, String> {
         cmd.args(args).env("PATH", tools_path()).stdin(Stdio::null()).stderr(Stdio::null());
         serde_json::from_slice(&cmd.output().ok()?.stdout).ok()
     };
+    let app = &crate::act::known_as(app);
     let found = run(&["find", "--app", app, "--name", name]).ok_or("couldn't look at the app")?;
     let matches = found.pointer("/data/matches").and_then(|m| m.as_array()).cloned().unwrap_or_default();
     // Only something that can be pressed, and only when it's clear which: with

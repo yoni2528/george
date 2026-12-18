@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { COMPUTER } from "../lib/system";
+import { COMPUTER, WINDOWS } from "../lib/system";
 import { keysOf } from "../lib/keys";
-import { installedHarnesses, useStore } from "../store";
+import { installedHarnesses, modelReady, useStore } from "../store";
 import { DesktopPanel, FIRST_MODELS, HarnessPanel, ListenPanel, SpeakPanel, refreshMachine } from "./SetupPanels";
 import { useTrial } from "../lib/trial";
 import { useFlash } from "../lib/local";
@@ -77,7 +77,7 @@ function TryIt() {
   const talkKey = useStore((s) => s.settings.talkKey);
   const keys = keysOf(talkKey);
   const settings = useStore((s) => s.settings);
-  const canHear = useStore((s) => s.settings.stt !== "off" && (s.settings.stt !== "local" || (!!s.machine?.whisper_server && s.machine.models.some((m) => m.id === s.settings.sttModel && m.downloaded))));
+  const canHear = useStore((s) => s.settings.stt !== "off" && (s.settings.stt !== "local" || modelReady(s)));
   const handsFree = settings.handsFree && settings.stt === "local";
   const mic = useVoice((v) => v.mic);
   const ear = useEar((e) => e.state);
@@ -242,12 +242,13 @@ export function Onboarding() {
       const st = useStore.getState();
       const here = installedHarnesses(m);
       if (here.length && !here.includes(st.settings.harness)) st.setSetting("harness", here[0]);
-      // Listening here on the computer, and "Hey George", unless changed: Whisper is
-      // recommended, and downloaded on the Listening step.
+      // Listening here on the computer, and "Hey George", unless changed: the model is
+      // recommended, and downloaded on the Listening step. A PC has one for Hebrew that
+      // it can keep up with; Whisper's own takes it half a minute a sentence.
       const ready = m.models.find((x) => x.downloaded && FIRST_MODELS.includes(x.id));
       st.setSetting("stt", "local");
       st.setSetting("handsFree", true);
-      st.setSetting("sttModel", ready?.id ?? (m.language === "he" ? "hebrew" : "turbo"));
+      st.setSetting("sttModel", ready?.id ?? (m.language === "he" ? (WINDOWS ? "hebrew-live" : "hebrew") : "turbo"));
     });
   }, []);
   useEffect(() => void page.current?.scrollTo(0, 0), [step]);

@@ -97,6 +97,8 @@ function fill(text: string, vars: Record<string, string | number>): string {
  * translated too, or names from the screen (an app, a button), to be kept as they are.
  */
 const FILLED: [RegExp, string, string[], boolean][] = [
+  [/^(.+) isn't signed in on this (Mac|PC)\. Open (Terminal|PowerShell), run `(.+)` and sign in\. Then send the message again\.$/s, "{name} isn't signed in on this {computer}. Open {terminal}, run `{command}` and sign in. Then send the message again.", ["name", "computer", "terminal", "command"], false],
+  [/^This version of (.+) is too old for George\. Open (Terminal|PowerShell) and run `(.+)`, then quit George and open it again\.$/s, "This version of {name} is too old for George. Open {terminal} and run `{update}`, then quit George and open it again.", ["name", "terminal", "update"], false],
   [/^Opened the tab (.+)$/s, "Opened the tab {title}", ["title"], false],
   [/^Opened (.+)$/s, "Opened {app}", ["app"], false],
   [/^Pressed (.+)$/s, "Pressed {name}", ["name"], false],

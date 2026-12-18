@@ -40,7 +40,7 @@ fn tailscale() -> Option<std::path::PathBuf> {
 }
 
 fn run(args: &[&str]) -> Result<String, String> {
-    let tool = tailscale().ok_or("Tailscale isn't installed on this Mac. Get it from tailscale.com, sign in, and try again.")?;
+    let tool = tailscale().ok_or_else(|| crate::sys::worded("Tailscale isn't installed on this Mac. Get it from tailscale.com, sign in, and try again."))?;
     let out = crate::sys::command(tool).args(args).output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
@@ -55,14 +55,14 @@ fn run(args: &[&str]) -> Result<String, String> {
 fn look_up() -> Result<Tailnet, String> {
     let status: Value = serde_json::from_str(&run(&["status", "--json"])?).map_err(|e| e.to_string())?;
     if status["BackendState"] != "Running" {
-        return Err("Tailscale isn't connected on this Mac. Open it and sign in.".into());
+        return Err(crate::sys::worded("Tailscale isn't connected on this Mac. Open it and sign in."));
     }
     let name = status["Self"]["DNSName"].as_str().unwrap_or_default().trim_end_matches('.').to_string();
     if name.is_empty() {
-        return Err("This Mac has no name on the tailnet. Turn on MagicDNS in Tailscale's admin console.".into());
+        return Err(crate::sys::worded("This Mac has no name on the tailnet. Turn on MagicDNS in Tailscale's admin console."));
     }
     if !status["CertDomains"].as_array().is_some_and(|d| d.iter().any(|d| d.as_str() == Some(name.as_str()))) {
-        return Err("Tailscale can't give this Mac an HTTPS certificate yet. Turn on HTTPS Certificates in Tailscale's admin console, under DNS.".into());
+        return Err(crate::sys::worded("Tailscale can't give this Mac an HTTPS certificate yet. Turn on HTTPS Certificates in Tailscale's admin console, under DNS."));
     }
     let user = status["Self"]["UserID"].to_string();
     let owner = status["User"][&user]["LoginName"].as_str().unwrap_or_default().to_string();

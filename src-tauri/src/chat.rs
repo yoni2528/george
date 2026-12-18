@@ -198,11 +198,11 @@ pub(crate) fn explain(harness: &str, error: &str) -> String {
         return format!("Anthropic didn't take the API key George has. Change or remove it in Settings, Assistant. ({})", error.trim());
     }
     if any(&["not logged in", "/login", "no_credential", "not authenticated", "authentication required", "auth_required", "unauthorized", "401", "token has expired", "token expired", "refresh token", "log in again", "sign in again"]) {
-        return format!("{name} isn't signed in on this Mac. Open Terminal, run `{command}` and sign in. Then send the message again.");
+        return crate::sys::worded(&format!("{name} isn't signed in on this Mac. Open Terminal, run `{command}` and sign in. Then send the message again."));
     }
     if any(&["unknown option", "unexpected argument", "unrecognized subcommand", "unrecognized option", "unknown argument"]) {
         let update = who.update;
-        return format!("This version of {name} is too old for George. Open Terminal and run `{update}`, then quit George and open it again.");
+        return crate::sys::worded(&format!("This version of {name} is too old for George. Open Terminal and run `{update}`, then quit George and open it again."));
     }
     if any(&["model is not supported", "model_not_found", "does not exist or you do not have access", "not have access to", "requires a newer version", "invalid model"]) {
         return format!("Your account can't use the model that's picked. Choose Default, or another one, by the message box. ({})", error.trim());
@@ -350,7 +350,11 @@ fn start_codex(turn: &Turn) -> Result<(Child, ChildStdin, BufReader<ChildStdout>
             std::fs::create_dir_all(&own).map_err(|e| e.to_string())?;
             params["cwd"] = json!(own);
             let home = home_dir();
+            #[cfg(not(windows))]
             let roots: Vec<String> = ["Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", ".george/routines"].iter().map(|d| format!("{home}/{d}")).collect();
+            // On a PC they're asked for: OneDrive moves some of them, and people move the rest.
+            #[cfg(windows)]
+            let roots: Vec<String> = crate::win::own_folders().into_iter().chain([format!("{home}/.george/routines")]).collect();
             params["config"] = json!({ "sandbox_workspace_write.writable_roots": roots });
         }
         if !turn.instructions.is_empty() {

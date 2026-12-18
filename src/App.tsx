@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { usesLive, useStore } from "./store";
+import { modelReady, usesLive, useStore } from "./store";
 import { answerAloud, answerConfirm, beginAnswer, followConfirm } from "./lib/confirm";
 import { Onboarding } from "./components/Onboarding";
 import { Sidebar } from "./components/Sidebar";
@@ -10,7 +10,8 @@ import { Settings } from "./components/Settings";
 import { Tour } from "./components/Tour";
 import { refreshMachine } from "./components/SetupPanels";
 import { sendMessage } from "./lib/chat";
-import { canListen, cancelListening, finishListening, startListening, stopSpeaking, useVoice, warmUpWhisper } from "./lib/voice";
+import { WINDOWS } from "./lib/system";
+import { canListen, cancelListening, finishListening, startListening, stopSpeaking, useVoice, warmUpWhisper, whyNotListening } from "./lib/voice";
 import { stopTurn } from "./lib/chat";
 import { closeBar, barConversation, startBar } from "./lib/bar";
 import { followPhones, phoneTarget } from "./lib/phone";
@@ -213,7 +214,11 @@ export function App() {
         // Held, you stay where you are and the bar answers. With no way to listen,
         // the window is all there is to offer.
         if (canListen()) listen_(true);
-        else void invoke("show_window");
+        else {
+          // Said, too: a key that only brings a window up looks like a key that's broken.
+          flash(whyNotListening());
+          void invoke("show_window");
+        }
         return;
       }
       const held = Date.now() - downAt;
@@ -235,7 +240,7 @@ export function App() {
   // Or no key at all: "Hey George", and then just talk.
   const handsFree = useStore((s) => s.settings.handsFree && (s.settings.onboarded || trial) && s.settings.stt === "local");
   const sttModel = useStore((s) => s.settings.sttModel);
-  const canHear = useStore((s) => !!s.machine?.whisper_server && s.machine.models.some((m) => m.id === s.settings.sttModel && m.downloaded));
+  const canHear = useStore(modelReady);
   useEffect(() => {
     if (!handsFree || !canHear) return;
     return listenHandsFree({
@@ -385,10 +390,10 @@ export function App() {
     };
   }, []);
 
-  // ⌘N for a new chat, ⌘, for settings, like any Mac app.
+  // ⌘N for a new chat, ⌘, for settings, like any Mac app. On a PC it's Ctrl that does it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
+      if (!(WINDOWS ? e.ctrlKey && !e.altKey : e.metaKey)) return;
       if (e.key === "n") {
         e.preventDefault();
         useStore.getState().openConversation(null);

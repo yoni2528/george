@@ -80,7 +80,12 @@ pub fn record_start(
     let mut slot = state.inner.lock().map_err(|e| e.to_string())?;
     if slot.is_some() { return Err("A recording is already active".into()); }
     if microphone_refused() {
-        return Err("George isn't allowed to use the microphone. Press Allow next to Microphone in George's Settings, Mac control.".into());
+        return Err(if cfg!(windows) {
+            "Windows has the microphone switched off for desktop apps. Switch it on in Windows Settings, under Privacy & security, Microphone."
+        } else {
+            "George isn't allowed to use the microphone. Press Allow next to Microphone in George's Settings, Mac control."
+        }
+        .into());
     }
     // Your voice comes first: whatever was being read out stops here, and so the
     // microphone doesn't pick George's own voice up either.
@@ -328,14 +333,16 @@ const GEMINI_PROMPT: &str = "Transcribe this recording word for word, in the lan
 Return only the transcript, with punctuation, and nothing else. If there is no speech, return nothing.";
 const NO_SPEECH: &str = "No speech was heard. Check the microphone and try again.";
 
-/// Transcribe a take. `engine` is "local" (the Whisper server George runs on this Mac)
-/// or "gemini". `language` is a code like "he" or "en", or "auto".
+/// Transcribe a take. `engine` is "local" (on this computer) or "gemini". `language` is a
+/// code like "he" or "en", or "auto". `model` is the local model that's picked: one George
+/// runs in itself answers here, and any other is whisper.cpp's server's to answer.
 #[tauri::command]
 pub async fn transcribe(
     engine: String,
     audio_b64: String,
     language: String,
     api_key: String,
+    model: Option<String>,
 ) -> Result<String, String> {
     if audio_b64.is_empty() {
         return Err("The recording is empty.".into());
@@ -344,6 +351,15 @@ pub async fn transcribe(
         return transcribe_gemini(api_key.trim(), audio_b64).await;
     }
     let audio = STANDARD.decode(audio_b64).map_err(|_| "The recording is empty.".to_string())?;
+    #[cfg(windows)]
+    if let Some(id) = model.as_deref().filter(|id| crate::whisper::model(id).is_ok_and(|m| m.own())) {
+        let recognizer = crate::whisper::own(id).await?;
+        let text = tauri::async_runtime::spawn_blocking(move || crate::sherpa::transcribe(&recognizer, &audio))
+            .await
+            .map_err(|e| e.to_string())??;
+        return if text.is_empty() { Err(NO_SPEECH.into()) } else { Ok(text) };
+    }
+    let _ = model;
     transcribe_local(audio, &language).await
 }
 

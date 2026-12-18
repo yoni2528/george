@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { COMPUTER, WINDOWS } from "../lib/system";
+import { COMPUTER, TERMINAL, WINDOWS } from "../lib/system";
 import { cannotListen, useEar } from "../lib/hands";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { companyOf, HARNESS_NAMES, signedOut, useStore } from "../store";
+import { companyOf, HARNESS_NAMES, modelReady, signedOut, useStore } from "../store";
 import type { HarnessId, Machine, Offer } from "../types";
 import { runJob, tellJob, useAnyRunning, useJob } from "../lib/downloads";
 import { speak, stopSpeaking, useVoice } from "../lib/voice";
@@ -14,6 +14,11 @@ export async function refreshMachine(): Promise<Machine | null> {
   try {
     const machine = await invoke<Machine>("detect_machine");
     useStore.getState().setMachine(machine);
+    // On a PC, a Whisper model picked before there was anything else, with no whisper.cpp
+    // to run it: the model George runs in itself takes over once it's here.
+    const { settings, setSetting } = useStore.getState();
+    const ours = machine.models.find((m) => m.own && m.downloaded);
+    if (WINDOWS && settings.stt === "local" && ours && !modelReady({ machine, settings })) setSetting("sttModel", ours.id);
     // Some agents take seconds to say which models they have: not waited for.
     void invoke<Offer[]>("agent_models").then((offers) => useStore.setState({ offers }), () => {});
     return machine;
@@ -257,13 +262,13 @@ export function HarnessPanel() {
           >
             {h.installed && signedOut({ offers }, h.id) && (
               <>
-                <div className="hint">{t("Run this in Terminal and sign in, then check again:")}</div>
+                <div className="hint">{t("Run this in {terminal} and sign in, then check again:", { terminal: TERMINAL })}</div>
                 <CopyLine text={h.sign_in} />
               </>
             )}
             {!h.installed && (
               <>
-                <div className="hint">{t("Install it from Terminal, sign in, then check again:")}</div>
+                <div className="hint">{t("Install it from {terminal}, sign in, then check again:", { terminal: TERMINAL })}</div>
                 <CopyLine text={h.install} />
               </>
             )}
@@ -493,14 +498,17 @@ function HowToTalk() {
 }
 
 /** `few`: only the two models worth starting with, for setting up. Settings shows them all. */
-/** Turbo for any language, and the one tuned for Hebrew. */
-export const FIRST_MODELS = ["turbo", "hebrew"];
+/** Turbo for any language, and the one tuned for Hebrew: on a PC, the one George runs in
+ *  itself, which is the one a PC keeps up with. */
+export const FIRST_MODELS = WINDOWS ? ["hebrew-live", "turbo"] : ["turbo", "hebrew"];
 
 export function ListenPanel({ few = false }: { few?: boolean }) {
   const machine = useStore((s) => s.machine);
   const settings = useStore((s) => s.settings);
   const setSetting = useStore((s) => s.setSetting);
   const local = settings.stt === "local";
+  // A model George runs in itself has no use for whisper.cpp.
+  const needsWhisper = !machine?.models.find((m) => m.id === settings.sttModel)?.own;
 
   return (
     <div className="panel">
@@ -511,12 +519,12 @@ export function ListenPanel({ few = false }: { few?: boolean }) {
           chosen={local}
           onPick={() => setSetting("stt", "local")}
           title={t("On this {computer}", { computer: COMPUTER })}
-          note={t("Whisper runs locally. Private, free, and works offline.")}
+          note={WINDOWS ? t("Runs on this PC. Private, free, and works offline.") : t("Whisper runs locally. Private, free, and works offline.")}
           right={<Badge ok>{t("Recommended")}</Badge>}
         >
           {local && (
             <>
-              {!machine?.whisper_server ? (
+              {!needsWhisper ? null : !machine?.whisper_server ? (
                 <div className="need">
                   <div className="hint">
                     {t("Local transcription runs on whisper.cpp, which isn't installed yet.")}
@@ -545,9 +553,10 @@ export function ListenPanel({ few = false }: { few?: boolean }) {
               )}
               <div className="models">
                 {(machine?.models ?? []).filter((m) => !few || FIRST_MODELS.includes(m.id)).map((m) => (
-                  <ModelRow key={m.id} id={m.id} recommended={few && m.id === settings.sttModel} />
+                  <ModelRow key={m.id} id={m.id} recommended={(few && m.id === settings.sttModel) || (WINDOWS && !few && m.own)} />
                 ))}
               </div>
+              {WINDOWS && <div className="hint">{t("Whisper's models are slow on a PC: a sentence can take half a minute. Zipformer is the one that keeps up.")}</div>}
             </>
           )}
         </Choice>

@@ -262,7 +262,8 @@ fn set_up(from: u64, on_progress: &Channel<Progress>) -> Result<(), String> {
     }
 }
 
-fn sum(path: &Path) -> Option<String> {
+/// A file's SHA-256, in hex.
+pub(crate) fn sum(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 1 << 20];

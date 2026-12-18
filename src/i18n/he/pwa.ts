@@ -57,6 +57,8 @@ export const PWA: Record<string, string> = {
   "This phone isn't paired with the Mac any more.": "הטלפון הזה כבר לא מצומד למק.",
   "The Mac didn't take that code. Show a new one and try again.": "המק לא קיבל את הקוד. מציגים קוד חדש ומנסים שוב.",
   "The Mac didn't pair.": "המק לא צימד.",
+  "That code isn't right, or it has expired. Show a new one on the PC.": "הקוד לא נכון, או שפג תוקפו. מציגים קוד חדש במחשב.",
+  "George can't see the screen. Allow Screen Recording for it on the PC.": "ג׳ורג׳ לא רואה את המסך במחשב.",
   "That code isn't right, or it has expired. Show a new one on the Mac.": "הקוד לא נכון, או שפג תוקפו. מציגים קוד חדש במק.",
   "George can't see the screen. Allow Screen Recording for it on the Mac.": "ג׳ורג׳ לא רואה את המסך. צריך לאשר לו הקלטת מסך במק.",
 };

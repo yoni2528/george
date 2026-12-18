@@ -235,7 +235,16 @@ fn listen(app: &AppHandle, turn: u64, first: &mut u64) -> Result<(), String> {
     let (heard, sound) = channel::<Vec<i16>>();
     let device = stt::microphone_name();
     // It belongs to this thread, and closes when this ends.
-    let (_stream, rate, channels) = stt::open_microphone(None, move |chunk| drop(heard.send(chunk)))?;
+    let (_stream, rate, channels) = match std::env::var_os("GEORGE_EAR_FILE") {
+        Some(file) => {
+            let (rate, channels) = from_a_recording(file.into(), heard);
+            (None, rate, channels)
+        }
+        None => {
+            let (stream, rate, channels) = stt::open_microphone(None, move |chunk| drop(heard.send(chunk)))?;
+            (Some(stream), rate, channels)
+        }
+    };
     let (mut thinner, mut cutter) = (Thinner::new(rate, channels), Cutter::new(*first));
     let mut checked = Instant::now();
     while TURN.load(SeqCst) == turn {
@@ -268,6 +277,41 @@ fn listen(app: &AppHandle, turn: u64, first: &mut u64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A recording in place of the microphone, for trying the ear out where there's none to
+/// speak into, or none that hears the speakers: `GEORGE_EAR_FILE` names a WAV file, and it's
+/// heard once it's there and again each time it changes. Quiet in between, as a room is.
+fn from_a_recording(file: std::path::PathBuf, heard: std::sync::mpsc::Sender<Vec<i16>>) -> (u32, u16) {
+    let read = |file: &std::path::Path| {
+        let mut reader = hound::WavReader::open(file).ok()?;
+        let spec = reader.spec();
+        Some((spec.sample_rate, spec.channels.max(1), reader.samples::<i16>().map_while(Result::ok).collect::<Vec<i16>>()))
+    };
+    let (rate, channels) = read(&file).map_or((RATE, 1), |(rate, channels, _)| (rate, channels));
+    std::thread::spawn(move || {
+        let changed = |file: &std::path::Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        // 20 ms at a time, as a microphone gives it.
+        let frame = (rate as usize / 50) * channels as usize;
+        let (mut last, mut waiting, mut quiet) = (None, VecDeque::<i16>::new(), 0u32);
+        let began = Instant::now();
+        for n in 1u32.. {
+            if waiting.is_empty() {
+                quiet += 1;
+                if quiet >= 100 && quiet % 25 == 0 && changed(&file) != last {
+                    last = changed(&file);
+                    waiting.extend(read(&file).map(|(_, _, samples)| samples).unwrap_or_default());
+                    quiet = 0;
+                }
+            }
+            let chunk: Vec<i16> = (0..frame).map(|_| waiting.pop_front().unwrap_or(0)).collect();
+            if heard.send(chunk).is_err() {
+                return;
+            }
+            std::thread::sleep((Duration::from_millis(20) * n).saturating_sub(began.elapsed()));
+        }
+    });
+    (rate, channels)
 }
 
 #[tauri::command]

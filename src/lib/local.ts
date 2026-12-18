@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { differsFromLocal, explicitFact, memoryCommand, observe, remember } from "./memory";
 import { shortcutRequest } from "./navigation";
 import { noteLocal, type Speech } from "./timing";
+import { WINDOWS } from "./system";
 
 /** One of the things George does itself, with no model: see `local.rs`. */
 export type LocalAction =
@@ -90,6 +91,40 @@ const APPS: Record<string, string> = {
   browser: "Safari",
   דפדפן: "Safari",
 };
+
+/** What a PC has and a Mac doesn't, by the names said for it. The names they have in
+ *  English are the ones Windows is asked for them by, whatever language it's in. */
+if (WINDOWS) {
+  Object.assign(APPS, {
+    "פנקס רשימות": "Notepad",
+    "פנקס הרשימות": "Notepad",
+    נוטפד: "Notepad",
+    notepad: "Notepad",
+    "סייר הקבצים": "File Explorer",
+    "סייר קבצים": "File Explorer",
+    סייר: "File Explorer",
+    קבצים: "File Explorer",
+    explorer: "File Explorer",
+    צייר: "Paint",
+    מצלמה: "Camera",
+    שעון: "Clock",
+    חנות: "Microsoft Store",
+    "לוח הבקרה": "Control Panel",
+    "לוח בקרה": "Control Panel",
+    "שורת הפקודה": "Command Prompt",
+    "שורת פקודה": "Command Prompt",
+    "כלי החיתוך": "Snipping Tool",
+    "כלי חיתוך": "Snipping Tool",
+    אדג: "Microsoft Edge",
+    edge: "Microsoft Edge",
+    וורד: "Word",
+    אקסל: "Excel",
+    פאוורפוינט: "PowerPoint",
+    אאוטלוק: "Outlook",
+    טימס: "Microsoft Teams",
+    teams: "Microsoft Teams",
+  });
+}
 
 /** Sites by the names people say. */
 const SITES: Record<string, string> = {

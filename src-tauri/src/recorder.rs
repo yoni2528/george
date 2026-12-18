@@ -312,7 +312,7 @@ fn safe(name: &str) -> String {
 /// same elements again later.
 fn save_tree(app: &str, file: &Path) {
     let Some(tool) = find_tool("agent-desktop") else { return };
-    let out = crate::sys::command(tool).args(["snapshot", "--app", app]).env("PATH", tools_path()).output();
+    let out = crate::sys::command(tool).args(["snapshot", "--app", &crate::act::known_as(app)]).env("PATH", tools_path()).output();
     if let Ok(out) = out {
         let _ = fs::write(file, out.stdout);
     }

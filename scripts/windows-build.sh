@@ -6,7 +6,9 @@ set -e
 cd "$(dirname "$0")/.."
 export PATH="/opt/homebrew/opt/llvm@18/bin:$PATH" XWIN_ACCEPT_LICENSE=1
 # What's handed out says nothing of where it was built, your user name included.
-export RUSTFLAGS="--remap-path-prefix=$HOME=~"
+# And Microsoft's C runtime goes inside George: the speech library he listens with on a PC
+# is built that way, and the two have to agree.
+export RUSTFLAGS="--remap-path-prefix=$HOME=~ -C target-feature=+crt-static"
 # C libraries keep the path they were built at, so cargo is reached by one that names nobody.
 ln -sfn "${CARGO_HOME:-$HOME/.cargo}" /tmp/george-cargo
 export CARGO_HOME=/tmp/george-cargo

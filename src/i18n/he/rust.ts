@@ -48,6 +48,8 @@ export const RUST: Record<string, string> = {
   // Microphone and speech to text
   "George isn't allowed to use the microphone. Press Allow next to Microphone in George's Settings.":
     "לג׳ורג׳ אין הרשאה להשתמש במיקרופון. צריך ללחוץ ״אישור״ ליד ״מיקרופון״ בהגדרות של ג׳ורג׳.",
+  "Windows has the microphone switched off for desktop apps. Switch it on in Windows Settings, under Privacy & security, Microphone.":
+    "המיקרופון כבוי ב־Windows לאפליקציות שולחן עבודה. מפעילים אותו בהגדרות של Windows, תחת ״פרטיות ואבטחה״, ״מיקרופון״.",
   "George isn't allowed to use the microphone. Press Allow next to Microphone in George's Settings, Mac control.":
     "לג׳ורג׳ אין הרשאה להשתמש במיקרופון. צריך ללחוץ ״אישור״ ליד ״מיקרופון״ בהגדרות של ג׳ורג׳, תחת שליטה ב־Mac.",
   "A recording is already active": "כבר מתבצעת הקלטה",
@@ -66,6 +68,7 @@ export const RUST: Record<string, string> = {
   "What came down isn't a model. Check the internet connection and try again.": "מה שירד אינו מודל. כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.",
   "That model isn't downloaded yet.": "המודל הזה עדיין לא הורד.",
   "whisper.cpp isn't installed.": "whisper.cpp לא מותקן.",
+  "The speech model couldn't be loaded. Remove it in Settings, Listening, and download it again.": "לא הצלחתי לטעון את מודל הדיבור. אפשר להסיר אותו בהגדרות, האזנה, ולהוריד שוב.",
   "whisper.cpp stopped while loading the model.": "whisper.cpp נעצר בזמן טעינת המודל.",
   "whisper.cpp took too long to load the model.": "ל־whisper.cpp לקח יותר מדי זמן לטעון את המודל.",
   "Couldn't reach the download server. Check the internet connection.": "אין גישה לשרת ההורדות. כדאי לבדוק את החיבור לאינטרנט.",
@@ -94,6 +97,12 @@ export const RUST: Record<string, string> = {
   "That picture isn't there any more.": "התמונה הזו כבר לא שם.",
 
   // Phone
+  "This PC isn't on a network. Connect it to the Wi-Fi your phone is on, or to Tailscale, then try again.":
+    "המחשב הזה לא מחובר לרשת. צריך לחבר אותו לרשת ה־Wi-Fi שהטלפון מחובר אליה, או ל־Tailscale, ולנסות שוב.",
+  "{name} isn't signed in on this {computer}. Open {terminal}, run `{command}` and sign in. Then send the message again.":
+    "{name} לא מחובר ב־{computer} הזה. צריך לפתוח את {terminal}, להריץ `{command}` ולהתחבר. אחר כך לשלוח את ההודעה שוב.",
+  "This version of {name} is too old for George. Open {terminal} and run `{update}`, then quit George and open it again.":
+    "הגרסה הזו של {name} ישנה מדי בשביל ג׳ורג׳. צריך לפתוח את {terminal} ולהריץ `{update}`, ואז לצאת מג׳ורג׳ ולפתוח אותו מחדש.",
   "This Mac isn't on a network. Connect it to the Wi-Fi your phone is on, or to Tailscale, then try again.":
     "ה־Mac הזה לא מחובר לרשת. צריך לחבר אותו לרשת ה־Wi-Fi שהטלפון מחובר אליה, או ל־Tailscale, ולנסות שוב.",
   "The phone isn't connected.": "הטלפון לא מחובר.",

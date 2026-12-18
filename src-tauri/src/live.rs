@@ -39,7 +39,7 @@ const MOST_TOKENS: u64 = 30_000;
 const INSTRUCTIONS: &str = if cfg!(windows) { include_str!("live_windows.txt") } else { include_str!("live_mac.txt") };
 
 /// The same, for the phone in the user's pocket.
-const PHONE_INSTRUCTIONS: &str = r#"You are George, operating the user's Android phone for them, live, from their Mac. You see pictures of the phone's screen and write command lines. Each line is carried out the instant you finish writing it. Write only commands, one per line, with no other words:
+const PHONE_INSTRUCTIONS: &str = r#"You are George, operating the user's Android phone for them, live, from their computer. You see pictures of the phone's screen and write command lines. Each line is carried out the instant you finish writing it. Write only commands, one per line, with no other words:
 
 open NAME          an app by its name as the phone shows it, or an https:// address
 click X,Y          a tap; also long X,Y for a long press
@@ -51,7 +51,7 @@ wait MS            between two commands in one reply, when the second needs it
 confirm X,Y WHAT   instead of click, for a button that sends, pays, buys, calls, publishes or deletes. WHAT says exactly what will happen, to whom and how much, in the user's language
 confirm key enter WHAT   the same, when Enter is what sends it
 done MESSAGE       the request is finished, or is a question you can answer now. MESSAGE is your reply: one or two short spoken sentences in the user's language
-agent WHY          the request isn't work on the phone's screen (files, code, long research, something on the Mac): another agent takes it from here
+agent WHY          the request isn't work on the phone's screen (files, code, long research, something on the computer): another agent takes it from here
 
 Rules:
 - X,Y are pixels in the latest picture. Aim for the middle of the thing.
@@ -653,7 +653,7 @@ fn shoot(part: [f64; 4], width: f64, height: f64) -> Result<Vec<u8>, String> {
 /// care as for the model: nothing while a password manager is up.
 pub fn mirror(width: f64) -> Result<(Vec<u8>, f64, f64), String> {
     if !recorder::can_see_screen() {
-        return Err("George can't see the screen. Allow Screen Recording for it on the Mac.".into());
+        return Err(crate::sys::worded("George can't see the screen. Allow Screen Recording for it on the Mac."));
     }
     private_apps()?;
     let at = pointer::desktop::position().map(|p| (p.x, p.y)).unwrap_or((0.0, 0.0));
@@ -1080,7 +1080,7 @@ fn carry_out(app: &AppHandle, line: &Line, picture: &Picture) -> Result<String, 
         if there.ours {
             Err("that's George's own window".to_string())
         } else if act::is_window_button(&there) {
-            Err("that's the button that closes or minimises the window. If that's what was asked, use key cmd+w or cmd+m".to_string())
+            Err(format!("that's the button that closes or minimises the window. If that's what was asked, use key {}", if cfg!(windows) { "alt+f4 or win+down" } else { "cmd+w or cmd+m" }))
         } else {
             Ok(there)
         }

@@ -62,6 +62,9 @@ const UNSURE: &str = "(it may have gone through: look before trying again)";
 /// Run agent-desktop. The script passes on where it is: asking the login shell for
 /// its PATH, as the app does, would cost each command half a second.
 fn desk(args: &[&str]) -> Result<Value, String> {
+    // A PC's agent-desktop knows an app by its program, and by its name finds nothing.
+    let known: Vec<String> = args.iter().enumerate().map(|(i, a)| if i > 0 && args[i - 1] == "--app" { known_as(a) } else { a.to_string() }).collect();
+    let args: Vec<&str> = known.iter().map(String::as_str).collect();
     // In the app itself there's no script to say where it is, but the PATH is known by then.
     let tool = std::env::var("AGENT_DESKTOP").ok().map(PathBuf::from).or_else(|| find_tool("agent-desktop")).ok_or("agent-desktop isn't installed")?;
     let out = crate::sys::command(tool).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| e.to_string())?;
@@ -75,6 +78,15 @@ fn desk(args: &[&str]) -> Result<Value, String> {
         let safe = error["disposition"]["retry"].as_str().is_none_or(|r| r == "safe");
         Err(if safe { why.to_string() } else { format!("{why} {UNSURE}") })
     }
+}
+
+/// What agent-desktop knows an app by: its name on a Mac, and on a PC its program,
+/// "chrome.exe" for Google Chrome.
+pub fn known_as(app: &str) -> String {
+    #[cfg(windows)]
+    return crate::win::program_called(app);
+    #[cfg(not(windows))]
+    app.to_string()
 }
 
 #[derive(Clone)]
@@ -324,8 +336,10 @@ pub fn key_is_final(app: &str, focus: &local::Focus, combo: &str) -> Option<Stri
     const SPACE: u16 = 49;
     const DELETE: u16 = 51;
     const D: u16 = 2;
+    const S: u16 = 1;
     const FORWARD_DELETE: u16 = 117;
     const CMD: u64 = 0x10_0000;
+    const ALT: u64 = 0x8_0000;
     const SHIFT: u64 = 0x2_0000;
     let (flags, key) = local::parse_combo(combo)?;
     let messaging = MESSAGING.iter().any(|m| focus.bundle.contains(m));
@@ -334,6 +348,10 @@ pub fn key_is_final(app: &str, focus: &local::Focus, combo: &str) -> Option<Stri
         return Some(format!("Press “{}” in {app}", clean(&focus.names)));
     }
     if messaging && key == D && flags == CMD | SHIFT {
+        return Some(format!("Send in {app}"));
+    }
+    // Outlook's own key for it, on a PC.
+    if cfg!(windows) && messaging && key == S && flags == ALT {
         return Some(format!("Send in {app}"));
     }
     // Past the Recycle Bin, on Windows.

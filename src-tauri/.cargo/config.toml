@@ -1,0 +1,7 @@
+# On Windows the C runtime is linked in. The speech libraries George links are built that
+# way, and it also means a new PC needs nothing from Microsoft installed before George runs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -22,6 +22,8 @@ function group(updatedAt: number): string {
 function UpdateButton() {
   const [ready, setReady] = useState<{ version: string; notes: string } | null>(null);
   const busy = useStore((s) => Object.keys(s.running).length > 0);
+  // Why the restart didn't happen, when it didn't: said on the button, not swallowed.
+  const [problem, setProblem] = useState("");
   useEffect(() => {
     const check = () => void invoke<typeof ready>("update_ready").then(setReady).catch(() => {});
     check();
@@ -33,10 +35,10 @@ function UpdateButton() {
     <button
       className="update-btn"
       disabled={busy}
-      title={busy ? t("Waiting for the answer in progress to finish") : ready.version ? `${t("George {version} is ready. Your chats stay.", { version: ready.version })}\n\n${ready.notes}`.trim() : t("A new version is ready")}
-      onClick={() => void invoke("update_restart")}
+      title={problem ? problem : busy ? t("Waiting for the answer in progress to finish") : ready.version ? `${t("George {version} is ready. Your chats stay.", { version: ready.version })}\n\n${ready.notes}`.trim() : t("A new version is ready")}
+      onClick={() => void invoke("update_restart").catch((e) => setProblem(t(String(e))))}
     >
-      <span className="update-dot" /> {t("Restart to update")}
+      <span className="update-dot" /> {problem ? t("The update didn't start") : t("Restart to update")}
     </button>
   );
 }

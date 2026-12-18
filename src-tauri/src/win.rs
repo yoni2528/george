@@ -7,12 +7,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, BSTR, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetStretchBltMode,
@@ -20,10 +21,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_FILENAME, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
@@ -38,10 +39,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, GWL_EXSTYLE,
+    CallNextHookEx, DispatchMessageW, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
     KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
     WS_EX_TOOLWINDOW,
@@ -241,6 +244,10 @@ const KEYS: &[(u16, u16)] = &[
     (24, 0xBB), (27, 0xBD), (30, 0xDD), (33, 0xDB), (39, 0xDE), (41, 0xBA), (42, 0xDC), (43, 0xBC), (44, 0xBF), (47, 0xBE), (50, 0xC0),
     (36, 0x0D), (48, 0x09), (49, 0x20), (51, 0x08), (53, 0x1B), (117, 0x2E), (123, 0x25), (126, 0x26), (124, 0x27), (125, 0x28), (115, 0x24), (119, 0x23), (116, 0x21), (121, 0x22),
     (122, 0x70), (120, 0x71), (99, 0x72), (118, 0x73), (96, 0x74), (97, 0x75), (98, 0x76), (100, 0x77), (101, 0x78), (109, 0x79), (103, 0x7A), (111, 0x7B),
+    (105, 0x7C), (107, 0x7D), (113, 0x7E), (106, 0x7F), (64, 0x80), (79, 0x81), (80, 0x82), (90, 0x83),
+    (114, 0x2D), (57, 0x14), (110, 0x5D),
+    // George's own numbers, for what only a PC has: Print Screen, and Win and Alt by themselves.
+    (200, 0x2C), (201, 0x5B), (202, 0x12),
 ];
 
 /// Press a key, with the modifiers in `flags` held.
@@ -250,7 +257,7 @@ pub fn press(flags: u64, key: u16) -> Result<(), String> {
     keys.push(key);
     let one = |key: u16, up: bool| {
         // The arrows and their neighbours, and the Windows key, share codes with the number pad.
-        let mut how = if matches!(key, 0x21..=0x28 | 0x2E | 0x5B) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        let mut how = if matches!(key, 0x21..=0x28 | 0x2C..=0x2E | 0x5B | 0x5D) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
         if up {
             how |= KEYEVENTF_KEYUP;
         }
@@ -357,11 +364,18 @@ pub fn listen(tx: Sender<Raw>) -> Result<Box<dyn FnOnce() + Send>, String> {
     std::thread::spawn(move || {
         let mut secret = (Instant::now() - Duration::from_secs(1), false);
         for raw in coming {
-            if matches!(raw, Raw::Key { .. }) {
+            if let Raw::Key { code, flags, .. } = &raw {
                 if secret.0.elapsed() > Duration::from_millis(250) {
                     secret = (Instant::now(), typing_is_secret());
                 }
-                if secret.1 {
+                let was = secret.1;
+                // Tab, Return and Escape, and anything with Ctrl or Alt, may move the keyboard
+                // to another field as a click does: the key after is asked about afresh, so
+                // the first letters of a password reached by Tab aren't taken for more of a name.
+                if matches!(*code, 36 | 48 | 53 | 76) || *flags & (CTRL | ALT | CMD) != 0 {
+                    secret.0 = Instant::now() - Duration::from_secs(1);
+                }
+                if was {
                     continue;
                 }
             } else {
@@ -474,8 +488,19 @@ fn window(handle: HWND) -> Window {
     let title = text_of(|t| unsafe { GetWindowTextW(handle, t) });
     let path = program_path(pid);
     let program = path.rsplit('\\').next().unwrap_or_default().to_lowercase();
-    // Windows' own newer apps all live in one program's windows, named after them.
-    let app = if program == "applicationframehost.exe" { title.clone() } else { described(&path) };
+    // Windows' own newer apps all live in one program's windows, named after them. The
+    // app itself is the window inside: "calculatorapp.exe", which is what it's known by.
+    if program == "applicationframehost.exe" {
+        let inside = unsafe { FindWindowExW(Some(handle), None, windows::core::w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()) }.ok();
+        let mut its = 0;
+        if let Some(inside) = inside {
+            unsafe { GetWindowThreadProcessId(inside, Some(&mut its)) };
+        }
+        let real = if its == 0 { String::new() } else { program_path(its).rsplit('\\').next().unwrap_or_default().to_lowercase() };
+        let program = if real.is_empty() { program } else { real };
+        return Window { handle, pid, app: title.clone(), title, program };
+    }
+    let app = described(&path);
     Window { handle, pid, title, program, app }
 }
 
@@ -518,6 +543,14 @@ pub fn apps_on_screen() -> Vec<String> {
 /// The middle of the window in front, in pixels.
 pub fn front_window_centre() -> Option<(f64, f64)> {
     let front = in_front()?;
+    // The desktop and the taskbar belong to every screen at once, and the middle of all of
+    // them may be on the one that isn't being looked at. The pointer is on the one that is.
+    let kind = text_of(|t| unsafe { GetClassNameW(front.handle, t) });
+    if matches!(kind.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        let mut pointer = POINT::default();
+        unsafe { GetCursorPos(&mut pointer) }.ok()?;
+        return Some((f64::from(pointer.x), f64::from(pointer.y)));
+    }
     let mut at = RECT::default();
     unsafe {
         // Without the invisible border around it.
@@ -558,11 +591,35 @@ fn show(handle: HWND) -> bool {
 
 /// A window of the app people mean by this name.
 fn window_called(app: &str) -> Option<Window> {
-    let wanted = app.trim().to_lowercase();
+    let wanted = plain(app);
+    // By its program too, with or without the ending: "chrome", "chrome.exe".
+    let program = wanted.trim_end_matches(".exe");
     let mut open: Vec<Window> = windows().into_iter().filter(|w| w.pid != std::process::id()).collect();
-    let exact = |w: &Window| w.app.to_lowercase() == wanted || w.program.trim_end_matches(".exe") == wanted;
-    let at = open.iter().position(exact).or_else(|| open.iter().position(|w| wanted.chars().count() > 3 && w.app.to_lowercase().contains(&wanted)))?;
+    let exact = |w: &Window| plain(&w.app) == wanted || w.program.trim_end_matches(".exe") == program;
+    let at = open.iter().position(exact).or_else(|| open.iter().position(|w| wanted.chars().count() > 3 && plain(&w.app).contains(&wanted)))?;
     Some(open.swap_remove(at))
+}
+
+/// A name as it's compared: Windows puts invisible direction marks in Hebrew ones.
+fn plain(name: &str) -> String {
+    crate::act::clean(name).to_lowercase()
+}
+
+/// What agent-desktop knows an app by on a PC: its program, "chrome.exe", where a Mac's
+/// knows it by its name. An app that isn't open is guessed at.
+pub fn program_called(app: &str) -> String {
+    let said = here(app);
+    let open = window_called(said).or_else(|| entry(said).and_then(|(local, _)| window_called(&local)));
+    if let Some(window) = open {
+        return window.program;
+    }
+    match plain(said).as_str() {
+        "google chrome" => "chrome.exe".into(),
+        "microsoft edge" => "msedge.exe".into(),
+        "brave browser" => "brave.exe".into(),
+        "firefox" => "firefox.exe".into(),
+        _ => said.to_string(),
+    }
 }
 
 /// Bring an app that's running to the front.
@@ -575,8 +632,9 @@ pub fn bring_up(app: &str) {
 /// The names said for what comes with a Mac, and what a PC has instead.
 fn here(app: &str) -> &str {
     match app.trim().to_lowercase().as_str() {
-        "finder" | "explorer" => "File Explorer",
+        "finder" | "explorer" | "files" => "File Explorer",
         "system settings" | "system preferences" => "Settings",
+        "calc" => "Calculator",
         "terminal" => "Terminal",
         "notes" => "Notepad",
         "safari" | "browser" => "Microsoft Edge",
@@ -587,13 +645,81 @@ fn here(app: &str) -> &str {
     }
 }
 
-/// Every app in the Start menu: its name, and the address that opens it.
+/// What comes with Windows, by the name it's asked for in English, and a part of the
+/// address its Start menu entry has in every language. The entry itself is named in the
+/// language Windows is in, "מחשבון", so the name alone finds nothing there.
+const BUILT_IN: &[(&str, &str)] = &[
+    ("calculator", "microsoft.windowscalculator_"),
+    ("notepad", "microsoft.windowsnotepad_"),
+    ("settings", "windows.immersivecontrolpanel_"),
+    ("file explorer", "microsoft.windows.explorer"),
+    ("terminal", "microsoft.windowsterminal_"),
+    ("control panel", "microsoft.windows.controlpanel"),
+    ("command prompt", "\\cmd.exe"),
+    ("paint", "microsoft.paint_"),
+    ("snipping tool", "microsoft.screensketch_"),
+    ("camera", "microsoft.windowscamera_"),
+    ("clock", "microsoft.windowsalarms_"),
+    ("maps", "microsoft.windowsmaps_"),
+    ("mail", "!microsoft.windowslive.mail"),
+    ("calendar", "!microsoft.windowslive.calendar"),
+    ("sticky notes", "microsoft.microsoftstickynotes_"),
+    ("phone link", "microsoft.yourphone_"),
+    ("media player", "microsoft.zunemusic_"),
+    ("microsoft store", "microsoft.windowsstore_"),
+];
+
+/// A name as it's said rather than written: in Hebrew "the notepad" is said as often as
+/// "notepad", and the Start menu has only the one.
+fn loose(name: &str) -> String {
+    let bare = |word: &str| word.strip_prefix('ה').filter(|rest| rest.chars().count() > 2).unwrap_or(word).to_string();
+    plain(name).split_whitespace().map(bare).collect::<Vec<_>>().join(" ")
+}
+
+/// The Start menu's entry for the app people mean by this name: what it's called there,
+/// and the address that opens it.
+fn entry(name: &str) -> Option<(String, String)> {
+    // Not there: it may have been installed since the list was made.
+    among(name, &installed_apps()).or_else(|| among(name, &asked_within(Duration::from_secs(30))))
+}
+
+fn among(name: &str, apps: &[(String, String)]) -> Option<(String, String)> {
+    let wanted = plain(name);
+    let id = |at: &str| at.rsplit_once("AppsFolder\\").map_or(at, |(_, id)| id).to_lowercase();
+    let by_name = || apps.iter().find(|(app, _)| plain(app) == wanted);
+    let built_in = || BUILT_IN.iter().find(|(said, _)| *said == wanted).and_then(|(_, part)| apps.iter().find(|(_, at)| id(at).contains(part)));
+    // "chrome" for Google Chrome, "cmd" for the command prompt.
+    let by_program = || apps.iter().find(|(_, at)| id(at).rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe") == wanted);
+    let as_said = || apps.iter().find(|(app, _)| loose(app) == loose(&wanted));
+    // A word of its name, "code" or "teams": the shortest name that has it.
+    let by_word = || {
+        (wanted.chars().count() > 3).then(|| apps.iter().filter(|(app, _)| plain(app).split(' ').any(|word| word == wanted)).min_by_key(|(app, _)| app.chars().count())).flatten()
+    };
+    by_name().or_else(built_in).or_else(by_program).or_else(as_said).or_else(by_word).cloned()
+}
+
+static KNOWN: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// Every app in the Start menu: its name, and the address that opens it. Asking takes a
+/// second or two, so what's known is given at once, and asked again behind that when it's
+/// old. George asks as he opens, and nobody waits for the first one either.
 pub fn installed_apps() -> Vec<(String, String)> {
-    static KNOWN: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    let have = KNOWN.lock().ok().and_then(|known| known.clone());
+    let Some((at, apps)) = have else { return asked_within(Duration::MAX) };
+    if at.elapsed() > Duration::from_secs(600) && !ASKING.swap(true, SeqCst) {
+        std::thread::spawn(|| {
+            asked_within(Duration::ZERO);
+            ASKING.store(false, SeqCst);
+        });
+    }
+    apps
+}
+
+/// The same, asked again unless it was this lately.
+fn asked_within(lately: Duration) -> Vec<(String, String)> {
     let Ok(mut known) = KNOWN.lock() else { return Vec::new() };
-    // Asking takes a second. What was installed since is found after a while.
-    if let Some((at, apps)) = known.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
-        let _ = at;
+    if let Some((_, apps)) = known.as_ref().filter(|(at, _)| at.elapsed() < lately) {
         return apps.clone();
     }
     const ASK: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }";
@@ -613,14 +739,19 @@ pub fn open_app(name: &str) -> bool {
     if let Some(window) = window_called(name) {
         return show(window.handle);
     }
-    let wanted = name.to_lowercase();
-    if !installed_apps().into_iter().find(|(app, _)| app.to_lowercase() == wanted).is_some_and(|(_, at)| open(&at)) {
+    let Some((local, at)) = entry(name) else { return false };
+    // Windows' own apps have its language's name on their windows too.
+    let called = || window_called(name).or_else(|| window_called(&local));
+    if let Some(window) = called() {
+        return show(window.handle);
+    }
+    if !open(&at) {
         return false;
     }
     // It may come up behind whatever is there.
     let since = Instant::now();
     while since.elapsed() < Duration::from_secs(4) {
-        if let Some(window) = window_called(name) {
+        if let Some(window) = called() {
             show(window.handle);
             break;
         }
@@ -722,12 +853,28 @@ unsafe fn label(of: &IUIAutomationElement, secret: bool) -> String {
     names.into_iter().find(|n| !n.is_empty()).unwrap_or_default().chars().take(80).collect()
 }
 
+/// Whether the window at a point is one of George's own. What's drawn in them is drawn by
+/// another program, the one that shows web pages, so what's found there doesn't say so:
+/// the window around it does.
+fn ours_at(x: f64, y: f64) -> bool {
+    unsafe {
+        let at = WindowFromPoint(POINT { x: x as i32, y: y as i32 });
+        if at.is_invalid() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetAncestor(at, GA_ROOT), Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
 /// What's at a point on screen.
 pub fn element_at(x: f64, y: f64) -> Element {
+    let own = ours_at(x, y);
     let found = look(move |automation| unsafe {
         let it = automation.ElementFromPoint(POINT { x: x as i32, y: y as i32 })?;
         let pid = it.CurrentProcessId()?;
-        let mut found = Element { pid, ours: pid as u32 == std::process::id(), ..Default::default() };
+        let mut found = Element { pid, ours: own || pid as u32 == std::process::id(), ..Default::default() };
         if found.ours {
             return Ok(found);
         }
@@ -762,11 +909,14 @@ pub fn element_at(x: f64, y: f64) -> Element {
         }
         Ok(found)
     });
-    found.unwrap_or_else(|| Element { app: front_app(), ..Default::default() })
+    found.unwrap_or_else(|| Element { app: front_app(), ours: own, ..Default::default() })
 }
 
+/// Whether what's typed now goes into a password field. A program that doesn't answer in
+/// time hasn't said no: it's taken for one, where being wrong costs a second try and not
+/// a password written down. One with nothing to say about its fields has said no.
 pub fn typing_is_secret() -> bool {
-    look(|automation| unsafe { Ok(secret(&automation.GetFocusedElement()?)) }).unwrap_or(false)
+    look(|automation| unsafe { Ok(automation.GetFocusedElement().is_ok_and(|it| secret(&it))) }).unwrap_or(true)
 }
 
 /// What the keyboard is in.
@@ -944,14 +1094,16 @@ pub fn ask_to_read_names() -> bool {
 
 /* ── Sound ── */
 
-/// Whether the user has turned the microphone off for programs, in Windows' settings.
+/// Whether the microphone is turned off for programs in Windows' settings: by the user, or
+/// for the whole PC, which is a switch of its own above theirs.
 pub fn microphone_off() -> bool {
     const PLACE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
-    [PLACE.to_string(), format!("{PLACE}\\NonPackaged")].iter().any(|place| {
+    let denied = |root: HKEY, place: &str| {
         let (mut text, mut size) = ([0u16; 16], 32u32);
-        let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(place.as_str()), &HSTRING::from("Value"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+        let read = unsafe { RegGetValueW(root, &HSTRING::from(place), &HSTRING::from("Value"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
         read.is_ok() && String::from_utf16_lossy(&text).trim_end_matches('\0') == "Deny"
-    })
+    };
+    denied(HKEY_LOCAL_MACHINE, PLACE) || denied(HKEY_CURRENT_USER, PLACE) || denied(HKEY_CURRENT_USER, &format!("{PLACE}\\NonPackaged"))
 }
 
 /// The voices Windows has: name and language.
@@ -997,9 +1149,25 @@ pub fn play(path: &Path) -> Result<(), String> {
 
 /* ── The computer ── */
 
-/// The language Windows is in, e.g. "he" or "en".
+/// The user's folders for files, where they really are: OneDrive takes Desktop and Documents
+/// into itself, and any of them may have been moved to another drive.
+pub fn own_folders() -> Vec<String> {
+    [FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Music]
+        .iter()
+        .filter_map(|which| unsafe {
+            let at = SHGetKnownFolderPath(which, KF_FLAG_DEFAULT, None).ok()?;
+            let folder = at.to_string().ok();
+            CoTaskMemFree(Some(at.0 as *const _));
+            folder
+        })
+        .collect()
+}
+
+/// The language Windows is in, e.g. "he" or "en": the one its own menus are shown in, which
+/// isn't always the one dates and numbers are written in. That one is the fallback.
 pub fn language() -> String {
-    let name = text_of(|t| unsafe { GetUserDefaultLocaleName(t) });
+    let shown = text_of(|t| unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(t), 0) });
+    let name = if shown.trim_end_matches('\0').is_empty() { text_of(|t| unsafe { GetUserDefaultLocaleName(t) }) } else { shown };
     name.trim_end_matches('\0').split('-').next().unwrap_or("en").to_lowercase()
 }
 
@@ -1054,6 +1222,43 @@ pub fn addresses() -> Vec<(std::net::Ipv4Addr, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every one of the user's folders is found, and is a folder that's there. By itself:
+    /// other tests move the home folder for the whole program, and Windows looks there.
+    #[test]
+    #[ignore]
+    fn the_users_folders_are_where_windows_says() {
+        let folders = own_folders();
+        assert_eq!(folders.len(), 6, "{folders:?}");
+        assert!(folders.iter().all(|f| Path::new(f).is_dir()), "{folders:?}");
+    }
+
+    /// The Start menu of a PC that's in Hebrew, and the names an app is asked for by.
+    #[test]
+    fn apps_are_found_by_what_they_are_called() {
+        let at = |id: &str| format!("shell:AppsFolder\\{id}");
+        let apps = vec![
+            ("מחשבון".to_string(), at("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")),
+            ("פנקס רשימות".to_string(), at("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")),
+            ("\u{200f}\u{200f}סייר הקבצים".to_string(), at("Microsoft.Windows.Explorer")),
+            ("Google Chrome".to_string(), at("Chrome")),
+            ("Visual Studio Code".to_string(), at("Microsoft.VisualStudioCode")),
+            ("Visual Studio Installer".to_string(), at("{6D809377-6AF0-444B-8957-A3773F02200E}\\Microsoft Visual Studio\\Installer\\setup.exe")),
+        ];
+        let found = |name: &str| among(name, &apps).map(|(app, _)| plain(&app));
+        // By the name it has in English, whatever the Start menu calls it.
+        assert_eq!(found("Calculator").as_deref(), Some("מחשבון"));
+        assert_eq!(found("Notepad").as_deref(), Some("פנקס רשימות"));
+        assert_eq!(found("File Explorer").as_deref(), Some("סייר הקבצים"));
+        // By the name it has there, and as that's said aloud.
+        assert_eq!(found("מחשבון").as_deref(), Some("מחשבון"));
+        assert_eq!(found("פנקס הרשימות").as_deref(), Some("פנקס רשימות"));
+        assert_eq!(found("סייר קבצים").as_deref(), Some("סייר הקבצים"));
+        // By its program, and by a word of its name.
+        assert_eq!(found("chrome").as_deref(), Some("google chrome"));
+        assert_eq!(found("code").as_deref(), Some("visual studio code"));
+        assert_eq!(found("Photoshop"), None);
+    }
 
     /// What the window in front is made of, as far as a browser's page.
     #[test]

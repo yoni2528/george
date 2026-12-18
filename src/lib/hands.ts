@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { t } from "../i18n";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { useStore } from "../store";
+import { modelReady, useStore } from "../store";
 import { answerConfirm, approves, beginAnswer, saysNo, saysYes, useConfirm } from "./confirm";
 import { flash, shortCommand } from "./local";
 import { isOwnVoice, noteSpeech, stopSpeaking, useVoice } from "./voice";
@@ -16,7 +16,7 @@ export const useEar = create<{ state: "off" | "asleep" | "awake"; hearing: boole
 const DOZE_MS = 20_000;
 
 const HEY = /^(hey|hi|hay|hello|ok|okay|היי|הי|הייי|הלו|אוקיי|אוקי|שלום)$/;
-const NAME = /^(george|georg|georges|jorge|גורג|גורגי|צורג|צורץ|גורץ|זורז|זורג|ורג)$/;
+const NAME = /^(george|georg|georges|jorge|גורג|גורגי|גורגה|גורגא|גורגו|גורגס|גיורג|גיורגי|גיורגה|גאורג|גורז|גורש|גורד|דורג|צורג|צורץ|גורץ|זורז|זורג|ורג)$/;
 const BYE =
   /^(thanks|thank you|thats all|thats it|bye|goodbye|go to sleep|stop listening|never mind|תודה|זהו|זה הוא|זה הכל|זה הכול|ביי|להתראות|לילה טוב|לך לישון|תפסיק להקשיב|תפסיק להאזין|אין צורך|לא צריך)( (thanks|george|very much|thats all|for now|תודה|רבה|זהו|זה הוא|זה הכל|זה הכול|גורג|ביי|בינתיים|לך))*$/;
 const STOP = /^((לא|רגע|אוקיי|no|ok|hey|היי|george|גורג) )*(stop|stop it|stop that|enough|cancel that|עצור|תעצור|תעצרי|עצרי|די|מספיק|תפסיק|תפסיקי)( (please|now|it|george|רגע|עכשיו|בבקשה|גורג|עם זה|את זה))*$/;
@@ -65,7 +65,10 @@ export function cannotListen(): string {
   const { settings, machine } = useStore.getState();
   if (settings.stt !== "local") return t("It needs transcription on this computer, so that nothing you say around George leaves it.");
   if (!machine) return "";
-  return machine.whisper_server && machine.models.some((m) => m.id === settings.sttModel && m.downloaded) ? "" : t("It needs whisper.cpp and a model, below.");
+  if (modelReady({ machine, settings })) return "";
+  // A model George runs in itself has nothing else to wait for, and where there's one of
+  // those it's the one to get.
+  return machine.models.some((m) => m.own) ? t("It needs its model, below.") : t("It needs whisper.cpp and a model, below.");
 }
 
 interface Hooks {
@@ -108,7 +111,7 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
   const write = (wav: string): Promise<string> => {
     const { sttModel, language } = useStore.getState().settings;
     const spoken = language === "auto" && sttModel === "hebrew" ? "he" : language;
-    return invoke<string>("transcribe", { engine: "local", audioB64: wav, language: spoken, apiKey: "" }).catch(() => "");
+    return invoke<string>("transcribe", { engine: "local", audioB64: wav, language: spoken, apiKey: "", model: sttModel }).catch(() => "");
   };
   const awake = () => useEar.getState().state === "awake";
   const doze = () => {
@@ -244,9 +247,14 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
   }, 500);
 
   useEar.setState({ state: "asleep", hearing: false, problem: "" });
-  void invoke("whisper_start", { id: useStore.getState().settings.sttModel })
-    .then(() => (over ? undefined : invoke("ear_start")))
-    .catch((e) => useEar.setState({ problem: String(e) }));
+  const { settings, machine } = useStore.getState();
+  const loaded = invoke("whisper_start", { id: settings.sttModel });
+  // A model George runs in itself takes a while to load the first time, on some PCs a
+  // quarter of a minute. He listens meanwhile: what's said then is written down as soon
+  // as it has loaded, rather than not heard at all.
+  const own = !!machine?.models.find((m) => m.id === settings.sttModel)?.own;
+  void (own ? Promise.resolve() : loaded).then(() => (over ? undefined : invoke("ear_start"))).catch((e) => useEar.setState({ problem: String(e) }));
+  if (own) loaded.catch((e) => useEar.setState({ problem: String(e) }));
 
   return () => {
     over = true;
