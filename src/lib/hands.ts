@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { modelReady, useStore } from "../store";
 import { answerConfirm, approves, beginAnswer, saysNo, saysYes, useConfirm } from "./confirm";
-import { flash, shortCommand } from "./local";
+import { flash } from "./local";
 import { isOwnVoice, noteSpeech, stopSpeaking, useVoice } from "./voice";
 
 /** Talking to George with no key held. Asleep he waits for "Hey George"; awake, whatever is
@@ -140,7 +140,9 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
     else if (now !== it) it.pauseReason = "late";
     else if (it.pauseReason !== "resumed") {
       const made = judge(said, true);
-      if (made.as !== "request" || !shortCommand(made.text)) it.pauseReason = "other";
+      // Any request, not only one that's done here and can be taken back: 220 ms on every
+      // request was worth more to the user than the odd sentence cut at a thought.
+      if (made.as !== "request") it.pauseReason = "other";
       else if (byKey() || useVoice.getState().speaking || !canFinish()) it.pauseReason = "busy";
       else {
         it.pauseReason = "requested";

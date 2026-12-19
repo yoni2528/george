@@ -24,7 +24,7 @@ const PAUSE_MS: u32 = 320;
 /// And this much is the end. In a conversation people stop to think.
 const END_ASLEEP_MS: u32 = 450;
 const END_AWAKE_MS: u32 = 850;
-// A complete, reversible local command during an active conversation. The
+// A request during an active conversation, once its words are written down. The
 // transcript can shorten only its first pause, never a correction or a new id.
 const SHORT_END_MS: u32 = 640;
 static SHORT_ID: AtomicU64 = AtomicU64::new(0);
