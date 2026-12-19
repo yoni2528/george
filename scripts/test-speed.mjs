@@ -65,7 +65,8 @@ modules["@tauri-apps/api/core"].invoke = async (name, arg) => {
 };
 modules["@tauri-apps/api/event"] = { listen: async (name, fn) => {
   listeners.set(name, fn);
-  return () => listeners.delete(name);
+  // Only its own: a second listener may have taken the name by the time this one lets go.
+  return () => void (listeners.get(name) === fn && listeners.delete(name));
 } };
 modules["../store"] = { useStore: { getState: () => ({ settings: {}, running: {} }) } };
 modules["./confirm"] = { useConfirm: { getState: () => confirmation }, beginAnswer: () => {} };
@@ -100,14 +101,77 @@ try {
   await flush();
   emit("end", 2, { quiet: 860, short: false });
   await flush();
-  assert.equal(speech[1].pauseReason, "resumed");
+  // A pause after more was said is asked about afresh, like the first.
+  assert.equal(speech[1].pauseReason, "requested");
   assert.deepEqual(requests, [wav, "תחזור לקלוד"]);
+  assert.deepEqual(asked, [1, 2]);
   confirmation.asking = { strict: true };
   emit("start", 3);
   emit("pause", 3, { wav });
   await flush();
-  assert.deepEqual(asked, [1]);
+  assert.deepEqual(asked, [1, 2]);
 } finally {
   off();
 }
-console.log("Hands-free preview, correction and confirmation checks passed.");
+
+// With a head start: a request is asked of the model at the pause and the longer silence
+// is kept; what was asked is dropped the moment more is said, and taken up, not dropped,
+// when the end brings the same words.
+const began = [], aheads = [], dropped = [], sent = [];
+asked.length = 0;
+confirmation.asking = null;
+let starts = true;
+const off2 = hands.listenHandsFree({
+  request: (s) => sent.push(s), stop: () => {}, canFinish: () => true,
+  began: () => began.push(1),
+  ahead: async (said, token) => { aheads.push([said, token]); return starts; },
+  dropAhead: (token) => dropped.push(token),
+});
+hands.useEar.setState({ state: "awake" });
+const settle = async () => { await flush(); await flush(); };
+try {
+  emit("start", 11);
+  assert.equal(began.length, 1);
+  emit("pause", 11, { wav: "תלחץ על לידים" });
+  await settle();
+  assert.deepEqual(aheads.map((a) => a[0]), ["תלחץ על לידים"]);
+  assert.deepEqual(asked, []);
+  emit("end", 11, { quiet: 860, short: false });
+  await settle();
+  assert.deepEqual(sent, ["תלחץ על לידים"]);
+  assert.deepEqual(dropped, []);
+  emit("start", 12);
+  emit("pause", 12, { wav: "תפתח את" });
+  await settle();
+  emit("more", 12);
+  assert.deepEqual(dropped, [aheads[1][1]]);
+  emit("pause", 12, { wav: "תפתח את הדוח" });
+  await settle();
+  assert.equal(aheads.length, 3);
+  emit("end", 12, { quiet: 860, short: false });
+  await settle();
+  assert.deepEqual(sent, ["תלחץ על לידים", "תפתח את הדוח"]);
+  assert.equal(dropped.length, 1);
+  // Nothing could be started for it, so the silence is all there is to wait for.
+  starts = false;
+  emit("start", 13);
+  emit("pause", 13, { wav: "תפתח מחשבון" });
+  await settle();
+  assert.deepEqual(asked, [13]);
+  emit("end", 13, { quiet: 640, short: true });
+  await settle();
+  assert.equal(dropped.length, 1);
+  // Asleep, his name with a request after it wakes him and is asked ahead like any other.
+  starts = true;
+  hands.useEar.setState({ state: "asleep" });
+  emit("start", 14);
+  assert.equal(began.length, 3);
+  emit("pause", 14, { wav: "היי ג׳ורג׳ תלחץ על לידים" });
+  await settle();
+  assert.equal(hands.useEar.getState().state, "awake");
+  assert.equal(aheads.at(-1)[0], "תלחץ על לידים");
+} finally {
+  off2();
+}
+assert.equal(dropped.at(-1), null);
+console.log("Hands-free preview, correction, confirmation and head start checks passed.");

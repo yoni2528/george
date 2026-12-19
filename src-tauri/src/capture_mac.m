@@ -71,7 +71,7 @@ CFDataRef george_jpeg(size_t width, size_t height, void *pixels) {
                                                                       CFSTR("public.jpeg"), 1, NULL);
         BOOL ok = NO;
         if (dest) {
-            NSDictionary *options = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.75 };
+            NSDictionary *options = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.6 };
             CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)options);
             ok = CGImageDestinationFinalize(dest);
             CFRelease(dest);

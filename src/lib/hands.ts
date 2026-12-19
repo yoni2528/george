@@ -77,6 +77,13 @@ interface Hooks {
   request: (said: string) => void;
   /** Stop everything. Says whether there was anything to stop. */
   stop: () => boolean;
+  /** Someone has begun to speak in a conversation: the screen may as well be on its way. */
+  began?: () => void;
+  /** What's been said so far reads as a whole request. Start on it now; it's dropped if
+   *  more is said. Says whether anything was started. */
+  ahead?: (said: string, token: number) => Promise<boolean>;
+  /** Drop what was started ahead: that one, or with null whatever there is. */
+  dropAhead?: (token: number | null) => void;
 }
 
 /** The conversation is closed by hand: back to waiting for the name. What's being said or
@@ -100,10 +107,14 @@ interface Utterance {
   pauseReason?: string;
   endAt?: number;
   text: Promise<string> | null;
+  /** How many times it's gone quiet. */
+  pauses?: number;
+  /** What the model was asked ahead of the end, and under which number. */
+  ahead?: { token: number; text: string };
 }
 
 /** Listen until what's returned is called. */
-export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void {
+export function listenHandsFree({ request, stop, canFinish, began, ahead, dropAhead }: Hooks): () => void {
   let now: Utterance | null = null;
   let quietFrom = Date.now();
   let over = false;
@@ -132,21 +143,41 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
     if (over || it.began <= closedAt || !said || isOwnVoice(said)) return;
     if (!awake()) {
       it.pauseReason = "wake";
-      return void (afterTheName(said) !== null && wake());
+      if (afterTheName(said) === null) return;
+      // His name wakes him, and what follows it in the same breath is a request like any other.
+      wake();
     }
     quietFrom = Date.now();
     if (NOISE.test(plain(said))) return;
     if (useConfirm.getState().asking) beginAnswer();
     else if (now !== it) it.pauseReason = "late";
-    else if (it.pauseReason !== "resumed") {
+    else {
       const made = judge(said, true);
-      // Any request, not only one that's done here and can be taken back: 220 ms on every
-      // request was worth more to the user than the odd sentence cut at a thought.
       if (made.as !== "request") it.pauseReason = "other";
       else if (byKey() || useVoice.getState().speaking || !canFinish()) it.pauseReason = "busy";
       else {
-        it.pauseReason = "requested";
-        void invoke("ear_short_command", { id: it.id }).catch(() => { it.pauseReason = "unavailable"; });
+        // The shorter wait for the end, for any request: 220 ms on each was worth more to
+        // the user than the odd sentence cut at a thought.
+        const shorter = () => {
+          it.pauseReason = "requested";
+          void invoke("ear_short_command", { id: it.id }).catch(() => { it.pauseReason = "unavailable"; });
+        };
+        if (!ahead) shorter();
+        else {
+          // One for the model is asked of it now. By the time it has an answer the silence
+          // will have shown whether that was all, so nothing waits on the silence and the
+          // longer one is kept, which cuts into fewer sentences. What's done here with no
+          // model has only the silence to wait for, and gets the shorter.
+          const token = Date.now();
+          const pause = it.pauses;
+          it.ahead = { token, text: made.text };
+          it.pauseReason = "ahead";
+          void ahead(made.text, token).catch(() => false).then((started) => {
+            if (started) return;
+            if (it.ahead?.token === token) it.ahead = undefined;
+            if (now === it && it.pauses === pause && it.text !== null) shorter();
+          });
+        }
       }
     }
     // Talked over: he lets the user speak, as a person would.
@@ -154,38 +185,55 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
   };
 
   const heard = async (it: Utterance, said: string) => {
-    if (over || it.began <= closedAt || !said || isOwnVoice(said)) return;
+    // Asked ahead at the last pause: taken up below if this is that request to the word,
+    // and dropped on every other way out.
+    const kept = it.ahead;
+    it.ahead = undefined;
+    let used = false;
+    try {
+      used = await heardWhole(it, said, kept?.text);
+    } finally {
+      if (kept && !used) dropAhead?.(kept.token);
+    }
+  };
+
+  /** Says whether it was sent on as a request in these very words. */
+  const heardWhole = async (it: Utterance, said: string, asked?: string): Promise<boolean> => {
+    if (over || it.began <= closedAt || !said || isOwnVoice(said)) return false;
     // A question is up: agreeing to it needs no name first, whoever it was asked by.
     const question = useConfirm.getState().asking;
-    if (question && !awake() && approves(withoutTheName(said))) return answerConfirm(question.id, true);
+    if (question && !awake() && approves(withoutTheName(said))) return void answerConfirm(question.id, true), false;
     const made = judge(said, awake());
-    if (made.as === "nothing") return;
+    if (made.as === "nothing") return false;
     wake();
-    if (made.as === "wake") return;
+    if (made.as === "wake") return false;
     const words = made.as === "request" ? made.text : withoutTheName(said);
     const asking = useConfirm.getState().asking;
     if (asking) {
       // Anyone in the room may be talking, and only a plain answer is taken for one. For
       // money and deletions a "yes" in passing isn't enough: it takes "I approve".
-      if (saysNo(words)) return answerConfirm(asking.id, false);
-      if (approves(words)) return answerConfirm(asking.id, true);
-      if (saysYes(words)) return asking.strict ? flash(/[א-ת]/.test(words) ? "תגיד ״אני מאשר״, או תלחץ Enter" : t("Say “I approve”, or press Return")) : answerConfirm(asking.id, true);
-      return;
+      if (saysNo(words)) answerConfirm(asking.id, false);
+      else if (approves(words)) answerConfirm(asking.id, true);
+      else if (saysYes(words)) asking.strict ? flash(/[א-ת]/.test(words) ? "תגיד ״אני מאשר״, או תלחץ Enter" : t("Say “I approve”, or press Return")) : answerConfirm(asking.id, true);
+      return false;
     }
     if (made.as === "stop") {
       stop();
-      return;
+      return false;
     }
     if (made.as === "bye") {
       stopSpeaking();
-      return doze();
+      doze();
+      return false;
     }
     stopSpeaking();
     await noteSpeech({
       downAt: it.began, upAt: it.ended, textAt: Date.now(), early: true,
       quietMs: it.quiet, short: it.short, pauseReason: it.short ? "short" : it.pauseReason ?? "noPreview", transcriptMs: it.transcriptMs, endAt: it.endAt,
     });
-    if (!over && it.began > closedAt) request(words);
+    if (over || it.began <= closedAt) return false;
+    request(words);
+    return words === asked;
   };
 
   // While a key is held, that's how George is being talked to.
@@ -195,11 +243,14 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
       if (byKey()) return;
       now = { id: payload.id, began: Date.now(), ended: 0, text: null };
       useEar.setState({ hearing: true, problem: "" });
+      // Not for his own voice read out loud, which the microphone hears too.
+      if (awake() && canFinish() && !useConfirm.getState().asking && !useVoice.getState().speaking) began?.();
     }),
     listen<{ id: number; wav: string }>("ear:pause", ({ payload }) => {
       if (now?.id !== payload.id) return;
       const it = now;
       it.ended = Date.now();
+      it.pauses = (it.pauses ?? 0) + 1;
       const text = write(payload.wav).then((said) => {
         if (it.text === text) it.transcriptMs = Date.now() - it.ended;
         return said;
@@ -212,6 +263,8 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
         now.text = null;
         now.transcriptMs = undefined;
         now.pauseReason = "resumed";
+        if (now.ahead) dropAhead?.(now.ahead.token);
+        now.ahead = undefined;
       }
     }),
     listen<{ id: number; wav: string | null; quiet: number; short: boolean }>("ear:end", ({ payload }) => {
@@ -226,8 +279,11 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
         it.ended = Date.now();
         it.text = write(payload.wav);
       }
-      if (byKey()) return;
-      void it.text?.then((said) => heard(it, said.trim()));
+      if (byKey() || !it.text) {
+        if (it.ahead) dropAhead?.(it.ahead.token);
+        return;
+      }
+      void it.text.then((said) => heard(it, said.trim()));
     }),
     listen("ear:nothing", () => {
       now = null;
@@ -238,6 +294,7 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
   // A key pressed in the middle of a sentence takes over from here.
   const offKey = useVoice.subscribe((v) => {
     if (v.mic !== "idle") {
+      if (now?.ahead) dropAhead?.(now.ahead.token);
       now = null;
       quietFrom = Date.now();
     }
@@ -260,6 +317,7 @@ export function listenHandsFree({ request, stop, canFinish }: Hooks): () => void
 
   return () => {
     over = true;
+    dropAhead?.(null);
     clearInterval(clock);
     offKey();
     offs.forEach((off) => void off.then((f) => f()));

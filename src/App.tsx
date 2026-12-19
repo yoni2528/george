@@ -9,7 +9,7 @@ import { Chat } from "./components/Chat";
 import { Settings } from "./components/Settings";
 import { Tour } from "./components/Tour";
 import { refreshMachine } from "./components/SetupPanels";
-import { sendMessage } from "./lib/chat";
+import { liveArgs, liveSession, sendMessage } from "./lib/chat";
 import { WINDOWS } from "./lib/system";
 import { canListen, cancelListening, finishListening, startListening, stopSpeaking, useVoice, warmUpWhisper, whyNotListening } from "./lib/voice";
 import { stopTurn } from "./lib/chat";
@@ -22,7 +22,7 @@ import { followRecording, recordingCommand, refreshRoutines, stopRecording, tryR
 import { endConversation, listenHandsFree } from "./lib/hands";
 import { noteSound } from "./lib/timing";
 import { heardInTrial, useTrial } from "./lib/trial";
-import { currentSpeech, listenForPartials, spokenContext, spokenFrom } from "./lib/voice";
+import { currentSpeech, listenForPartials, spokenContext, spokenFrom, type FrontContext } from "./lib/voice";
 import { language, t, useLanguage } from "./i18n";
 
 /** The sound that says "heard you", the moment the key is let go. */
@@ -46,6 +46,7 @@ function listen_(request: boolean): void {
   // An answer to a question in the bar isn't a request either.
   answering = request ? beginAnswer() : null;
   forAgent = request && !useRecording.getState().active && answering === null;
+  if (forAgent) glanceNow();
   void startListening();
 }
 const words = (text: string) => text.toLowerCase().replace(/[.,!?;:"'“”״׳]+/g, " ").split(/\s+/).filter(Boolean);
@@ -114,6 +115,28 @@ function continuation(heard: string): string | null {
   return parts.slice(at).join(" ");
 }
 
+/** Someone has begun to speak to George. Sending a picture takes longer than anything else
+ *  in a round with the model, so the screen goes to it now: when the words are known, it's
+ *  there. Not when it's the phone's screen that's meant, or what's said is being recorded. */
+function glanceNow(): void {
+  if (phoneTarget() || useRecording.getState().active) return;
+  const session = liveSession();
+  if (session) void invoke("live_glance", session).catch(() => {});
+}
+
+/** What's been heard so far reads as a whole request, though more may follow. If it's one
+ *  for the model, it's asked now: all that George does itself, or that isn't work on this
+ *  screen, waits for the end as before. Says whether the model was asked. */
+async function askAhead(said: string, token: number): Promise<boolean> {
+  if (phoneTarget() || useRecording.getState().active || recordingCommand(said)) return false;
+  if (memoryCommand(said) || explicitFact(said) || /^(?:תזכור|זכור|תשמור בזיכרון|remember) /i.test(said)) return false;
+  if (shortcutRequest(said) !== undefined) return false;
+  const from = document.hasFocus() ? undefined : await invoke<FrontContext>("front_context").catch(() => undefined);
+  if (matchLocal(said, from?.app ?? "")) return false;
+  const args = liveArgs(said, from);
+  return !!args && (await invoke<boolean>("live_ahead", { token, ...args }).catch(() => false));
+}
+
 /** What was just said, in full: done on the spot if it's one of the things George does
  *  itself, otherwise handed to the agent. If the agent already has the start of it,
  *  only what's new goes. */
@@ -124,10 +147,12 @@ async function heardRequest(heard: string): Promise<void> {
   const rest = given ? continuation(heard) : heard;
   handedOver = [];
   if (!given) {
-    if (tryRecording(heard, true)) return;
+    // None of these is asked of the model ahead; if one was all the same, it's dropped.
+    const notAhead = () => void invoke("live_ahead_cancel", { token: null }).catch(() => {});
+    if (tryRecording(heard, true)) return notAhead();
     const phone = phoneTarget();
-    if (phone) return void sendMessage(heard, { spoken: true, phone });
-    if (await tryLocal(heard, spokenFrom(), currentSpeech())) return;
+    if (phone) return notAhead(), void sendMessage(heard, { spoken: true, phone });
+    if (await tryLocal(heard, spokenFrom(), currentSpeech())) return notAhead();
     return void sendMessage(heard, { spoken: true, from: spokenContext() });
   }
   // On a second listen the transcript read differently: the agent gets it whole.
@@ -251,6 +276,9 @@ export function App() {
         void heardRequest(said);
       },
       stop: stopEverything,
+      began: glanceNow,
+      ahead: askAhead,
+      dropAhead: (token) => void invoke("live_ahead_cancel", { token }).catch(() => {}),
     });
   }, [handsFree, canHear, sttModel]);
 

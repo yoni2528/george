@@ -24,6 +24,13 @@ pub struct Measures {
     pub replies: usize,
     pub unchanged: usize,
     pub early_done: usize,
+    /// Requests whose first round was asked before the user was known to have finished.
+    pub ahead: usize,
+    /// And how long before the request itself that was.
+    pub ahead_ms: u64,
+    /// Rounds asked with words alone, the picture having been sent while the user spoke.
+    pub glanced: usize,
+    pub jpeg_bytes: u64,
     pub legacy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shortcut_verified_us: Option<u64>,
@@ -35,6 +42,13 @@ pub const NAVIGATION: &[u64] = &[70, 150, 260, 420, 650, 950];
 
 pub fn similar(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 12).take(9).count() <= 8
+}
+
+/// Alike but for a small part of it, a fiftieth: a clock, a caret, George's own bar.
+/// A page scrolled or a window opened is far more than that.
+pub fn close(a: &[u8], b: &[u8]) -> bool {
+    let most = a.len() / 50;
+    a.len() == b.len() && a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 12).take(most + 1).count() <= most
 }
 
 pub fn ready(navigation: bool, changed: bool, stable: bool) -> bool {
@@ -88,6 +102,21 @@ impl PendingWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_change_is_still_the_same_screen() {
+        let screen = vec![100u8; 160 * 96];
+        let mut bar = screen.clone();
+        // George's own bar moving, a clock, a caret: a few hundred cells at most.
+        bar[..300].fill(200);
+        assert!(close(&screen, &bar));
+        assert!(!similar(&screen, &bar));
+        // A page scrolled, or a window opened over a part of it.
+        let mut window = screen.clone();
+        window[..2000].fill(200);
+        assert!(!close(&screen, &window));
+        assert!(!close(&screen, &screen[1..]));
+    }
 
     #[test]
     fn a_silent_first_picture_can_be_retried_once_only_before_any_work() {

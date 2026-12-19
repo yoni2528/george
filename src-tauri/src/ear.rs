@@ -21,6 +21,9 @@ const FRAME_MS: u32 = 20;
 const BEFORE: usize = RATE as usize * 4 / 10;
 /// This much silence is a pause: the words so far are written down in case it's the end.
 const PAUSE_MS: u32 = 320;
+/// In a conversation they're written down sooner. If that was the end, the model is asked
+/// while the silence is still being listened to, and each of these is time off the answer.
+const PAUSE_AWAKE_MS: u32 = 200;
 /// And this much is the end. In a conversation people stop to think.
 const END_ASLEEP_MS: u32 = 450;
 const END_AWAKE_MS: u32 = 850;
@@ -136,17 +139,19 @@ impl Cutter {
             now.quiet_ms = 0;
             if std::mem::take(&mut now.paused) {
                 now.resumed = true;
+                // What was asked for the pause before went with it; the next is asked about afresh.
+                let _ = SHORT_ID.compare_exchange(now.id, 0, SeqCst, SeqCst);
                 news.push(News::More(now.id));
             }
         } else {
             now.quiet_ms += FRAME_MS;
         }
         let spoke = now.loud_ms >= LEAST_MS;
-        if spoke && !now.paused && now.quiet_ms >= PAUSE_MS {
+        if spoke && !now.paused && now.quiet_ms >= if awake { PAUSE_AWAKE_MS } else { PAUSE_MS } {
             now.paused = true;
             news.push(News::Pause(now.id, now.samples.clone()));
         }
-        let short = awake && now.paused && !now.resumed && now.id == SHORT_ID.load(SeqCst);
+        let short = awake && now.paused && now.id == SHORT_ID.load(SeqCst);
         let over = now.quiet_ms >= if short { SHORT_END_MS } else if awake { END_AWAKE_MS } else { END_ASLEEP_MS };
         if over || now.samples.len() >= if awake { MOST_AWAKE } else { MOST_ASLEEP } {
             if let Some(done) = self.now.take() {

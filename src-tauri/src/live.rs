@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +123,42 @@ struct Session {
     tokens: u64,
     /// It says where things are in thousandths of the picture, not in its pixels.
     thousandths: bool,
+    /// Which one it is, of all that were opened: a picture sent to another is no use to it.
+    serial: u64,
+}
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// A round on its way to the model: the picture, or words about one it has.
+struct Shown {
+    asked: Instant,
+    began: u64,
+    /// The page in front then, to know if a command led off it.
+    page: String,
+    id: u64,
+}
+
+/// A request asked of the model before it was certain the user had finished saying it.
+/// Nothing that comes back is read, let alone done, until the request itself arrives. If
+/// more is said first it's called off, and the session it went to goes with it.
+struct Ahead {
+    token: u64,
+    conversation: String,
+    text: String,
+    serial: u64,
+    picture: Picture,
+    sample: Sample,
+    shown: Shown,
+    measures: Measures,
+}
+
+/// The screen as the model saw it with nothing asked yet, sent while the user was still
+/// speaking. Sending a picture takes longer than anything else in a round; this way it's
+/// over before the words are known, and they go alone.
+struct Glance {
+    serial: u64,
+    picture: Picture,
+    sample: Sample,
+    at: u64,
 }
 
 /// What goes with one screen: the Mac's, or a phone's. Each can be worked on its own.
@@ -134,10 +170,12 @@ struct Desk {
     running: Mutex<Option<(String, String)>>,
     stop: AtomicBool,
     instructions: &'static str,
+    ahead: Mutex<Option<Ahead>>,
+    glance: Mutex<Option<Glance>>,
 }
 
 const fn desk(instructions: &'static str) -> Desk {
-    Desk { session: Mutex::new(None), added: Mutex::new(Vec::new()), running: Mutex::new(None), stop: AtomicBool::new(false), instructions }
+    Desk { session: Mutex::new(None), added: Mutex::new(Vec::new()), running: Mutex::new(None), stop: AtomicBool::new(false), instructions, ahead: Mutex::new(None), glance: Mutex::new(None) }
 }
 static MAC: Desk = desk(INSTRUCTIONS);
 static PHONE: Desk = desk(PHONE_INSTRUCTIONS);
@@ -280,7 +318,7 @@ impl Session {
                 }
             }
         });
-        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false };
+        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false, serial: SERIAL.fetch_add(1, SeqCst) };
         if engine == Engine::Codex {
             session.call("initialize", json!({ "clientInfo": { "name": "george", "title": "George", "version": env!("CARGO_PKG_VERSION") } }))?;
             session.write(&json!({ "jsonrpc": "2.0", "method": "initialized" }))?;
@@ -358,6 +396,41 @@ impl Session {
         }
     }
 
+    /// Words alone, about a picture it already has.
+    fn say(&mut self, text: &str) -> Result<u64, String> {
+        match self.engine {
+            Engine::Acp(_) => self.ask("session/prompt", json!({ "sessionId": self.thread, "prompt": [{ "type": "text", "text": text }] })),
+            Engine::Codex => self.ask("turn/start", json!({ "threadId": self.thread, "effort": self.effort, "summary": "none", "input": [{ "type": "text", "text": text }] })),
+            Engine::Claude => {
+                self.write(&json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } }))?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// Let an answer nobody needs run to its end. False if it didn't end in time.
+    fn hear_out(&mut self, id: u64, most: Duration) -> bool {
+        let since = Instant::now();
+        while since.elapsed() < most {
+            match self.from.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => {
+                    self.refuse(&event);
+                    for news in self.understand(&event, id) {
+                        match news {
+                            News::Tokens(tokens) => self.tokens = tokens,
+                            News::Over => return true,
+                            News::Failed(_) => return false,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        false
+    }
+
     /// Cut the answer being written short. Its end is still announced.
     fn cut(&mut self, turn: &str) {
         self.next_id += 1;
@@ -403,6 +476,8 @@ impl Session {
     }
 
     fn fresh_thread(&mut self) -> Result<(), String> {
+        // Nothing sent before is in the new one, a picture sent ahead included.
+        self.serial = SERIAL.fetch_add(1, SeqCst);
         if let Engine::Acp(cli) = self.engine {
             let (home, model) = (data_dir().join("live").to_string_lossy().into_owned(), self.model.clone());
             let effort = self.effort.clone();
@@ -573,6 +648,15 @@ impl Sample {
             _ => false,
         }
     }
+
+    /// The same screen but for a small part of it. Only a sample taken in memory can tell.
+    fn close(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(target_os = "macos")]
+            (Self::Grid(a), Self::Grid(b)) => speed::close(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// One picture of the screen, and how to get from it back to the screen.
@@ -604,6 +688,7 @@ impl Picture {
             self.data = frame.jpeg()?;
             _metrics.jpeg_us += start.elapsed().as_micros() as u64;
         }
+        _metrics.jpeg_bytes += self.data.len() as u64;
         Ok(())
     }
 
@@ -1407,12 +1492,9 @@ impl Run<'_> {
         self.screen.desk().stop.load(SeqCst) || self.screen.stopped_since(self.started)
     }
 
-    /// Send one picture and carry out what comes back, line by line as it's written.
-    fn look(&mut self, session: &mut Session, text: String, picture: &Picture, keep_waits: bool) -> Result<Reply, String> {
-        let asked = Instant::now();
-        let began = now_ms();
-        let page = self.screen.address();
-        let id = session.show(&text, picture)?;
+    /// Carry out what comes back for what was shown, line by line as it's written.
+    fn listen(&mut self, session: &mut Session, picture: &Picture, keep_waits: bool, shown: Shown) -> Result<Reply, String> {
+        let Shown { asked, began, page, id } = shown;
         self.metrics.rounds += 1;
         let (mut turn, mut written, mut first) = (String::new(), String::new(), None);
         let mut outcome: Option<Reply> = None;
@@ -1624,7 +1706,9 @@ impl Run<'_> {
             }
             // A reply of words, with nothing to do and no done, to a request nothing was done for
             // yet: those words are the answer. In the middle of work they're only a remark.
-            if over && outcome.is_none() && commands == 0 && self.steps == 0 && !skipping && !prose.is_empty() {
+            // Except "wait" by itself, which is what it writes when shown the screen ahead of a request.
+            let only_waits = prose.iter().all(|p| p.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("wait"));
+            if over && outcome.is_none() && commands == 0 && self.steps == 0 && !skipping && !prose.is_empty() && !only_waits {
                 self.send(json!({ "type": "delta", "text": prose.join("\n") }));
                 outcome = Some(Reply::Done);
             }
@@ -1744,6 +1828,62 @@ impl Ended {
     }
 }
 
+/// What a request opens with, ahead of the picture.
+fn opening_words(fresh: bool, before: &str, missed: &str, memory: &str, text: &str, screen: &Screen) -> String {
+    let mut opening = String::new();
+    if fresh {
+        opening.push_str("A new conversation; leave earlier ones aside.\n");
+        if !before.is_empty() {
+            opening.push_str(&format!("Said in it so far, to know what's meant. None of it is a request now:\n{before}\n"));
+        }
+    } else if !missed.is_empty() {
+        opening.push_str(&format!("Done by the other agent since, as if by you:\n{missed}\n"));
+    }
+    opening.push_str(memory);
+    if matches!(screen, Screen::Mac) && ink::count() > 0 {
+        opening.push_str(&format!("{} drawings of yours are still on the screen. Erase them first if they have nothing to do with this.\n", ink::count()));
+    }
+    opening.push_str(&format!("User: {}\n", one_line(text)));
+    opening
+}
+
+/// The picture sent while the user was speaking, if this session has it and the screen
+/// still looks like it. Either way it's spent: the next round has a picture of its own.
+fn glance_for(desk: &Desk, session: &Session, screen: &Screen, picture: &Picture, sample: &Sample) -> bool {
+    let Some(glance) = desk.glance.lock().ok().and_then(|mut g| g.take()) else { return false };
+    glance.serial == session.serial
+        && now_ms().saturating_sub(glance.at) < 15_000
+        && !screen.touched_since(glance.at)
+        && glance.picture.size == picture.size
+        && glance.picture.origin == picture.origin
+        && glance.sample.close(sample)
+}
+
+/// Send a round to the model: the picture, or on a request's first round only the words,
+/// when it was sent this very screen while the user was speaking.
+#[allow(clippy::too_many_arguments)]
+fn send_round(session: &mut Session, desk: &Desk, screen: &Screen, mut words: String, picture: &mut Picture, sample: &Sample, page: String, first: bool, metrics: &mut Measures) -> Result<Shown, String> {
+    if first && glance_for(desk, session, screen, picture, sample) {
+        // Worded this plainly because without a picture beside it the request was taken, one
+        // time in four, for more of what had been said before: tried on the model, eight
+        // requests each way.
+        words.push_str(&format!(
+            "{} The user has finished speaking, and that last line is what they ask now. Carry it out on the screen in the picture above, which is {}x{} and hasn't changed. Commands only, as always.",
+            picture.about, picture.size.0, picture.size.1
+        ));
+        metrics.glanced += 1;
+        return Ok(Shown { asked: Instant::now(), began: now_ms(), page, id: session.say(&words)? });
+    }
+    if session.thousandths {
+        picture.size = (1000.0, 1000.0);
+        words.push_str(&format!("{} X and Y run from 0 to 1000 across and down the picture:", picture.about));
+    } else {
+        words.push_str(&format!("{} The picture is {}x{}:", picture.about, picture.size.0, picture.size.1));
+    }
+    picture.encode(metrics)?;
+    Ok(Shown { asked: Instant::now(), began: now_ms(), page, id: session.show(&words, picture)? })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &str, conversation: &str, text: &str, before: &str, missed: &str, memory: &str, events: &Channel<Value>, metrics: &mut Measures) -> Result<Ended, String> {
     if matches!(screen, Screen::Mac) && !pointer::controller_pointer_permission(false) {
@@ -1752,35 +1892,34 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
     let desk = screen.desk();
     let mut slot = desk.session.lock().map_err(|e| e.to_string())?;
     let opened = Instant::now();
+    // Asked ahead, while the user was still speaking: if that was this very request, its
+    // answer is already on the way. If it was anything else, that answer is still coming,
+    // and the session it's coming on goes with it.
+    let wanted = if effort.is_empty() { "low" } else { effort };
+    let mut ahead = desk.ahead.lock().ok().and_then(|mut a| a.take());
+    if let Some(a) = &ahead {
+        let same = matches!(screen, Screen::Mac) && a.conversation == conversation && a.text == text
+            && slot.as_mut().is_some_and(|s| s.serial == a.serial && s.engine == engine && s.model == model && s.effort == wanted && s.alive());
+        if !same {
+            crate::note("live: what was asked ahead wasn't this request");
+            *slot = None;
+            ahead = None;
+        }
+    }
     // A conversation grown too long starts over; for Claude that's a new session.
-    if slot.as_ref().is_some_and(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS) {
+    if ahead.is_none() && slot.as_ref().is_some_and(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS) {
         *slot = None;
     }
     let session = ready(&mut slot, engine, model, effort, desk.instructions)?;
-    if session.tokens > MOST_TOKENS {
+    if ahead.is_none() && session.tokens > MOST_TOKENS {
         session.fresh_thread()?;
     }
     let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false, metrics, trail: navigation::Trail::default() };
     let boot = opened.elapsed().as_millis() as u64;
     let _ = events.send(json!({ "type": "sent", "at": now_ms(), "bootMs": if boot > 50 { Some(boot) } else { None } }));
-    let prompt = |fresh: bool| {
-        let mut opening = String::new();
-        if fresh {
-            opening.push_str("A new conversation; leave earlier ones aside.\n");
-            if !before.is_empty() {
-                opening.push_str(&format!("Said in it so far, to know what's meant. None of it is a request now:\n{before}\n"));
-            }
-        } else if !missed.is_empty() {
-            opening.push_str(&format!("Done by the other agent since, as if by you:\n{missed}\n"));
-        }
-        opening.push_str(memory);
-        if matches!(screen, Screen::Mac) && ink::count() > 0 {
-            opening.push_str(&format!("{} drawings of yours are still on the screen. Erase them first if they have nothing to do with this.\n", ink::count()));
-        }
-        opening.push_str(&format!("User: {}\n", one_line(text)));
-        opening
-    };
-    let mut opening = prompt(session.conversation != conversation);
+    let prompt = |fresh: bool| opening_words(fresh, before, missed, memory, text, screen);
+    // What was asked ahead opened with these words already.
+    let mut opening = if ahead.is_some() { String::new() } else { prompt(session.conversation != conversation) };
     session.conversation = conversation.to_string();
     let mut keep_waits = asks_to_wait(text);
     let mut last: Option<Sample> = None;
@@ -1792,6 +1931,19 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         if run.stopped() {
             return Ok(Ended::now());
         }
+        let (picture, sample, at) = if let Some(a) = ahead.take() {
+            // The picture went before the user had finished speaking, and what was
+            // written back since has been waiting to be read.
+            run.metrics.ahead += 1;
+            run.metrics.ahead_ms += a.shown.asked.elapsed().as_millis() as u64;
+            run.metrics.captures += a.measures.captures;
+            run.metrics.native_frames += a.measures.native_frames;
+            run.metrics.capture_us += a.measures.capture_us;
+            run.metrics.jpeg_us += a.measures.jpeg_us;
+            run.metrics.jpeg_bytes += a.measures.jpeg_bytes;
+            run.metrics.glanced += a.measures.glanced;
+            (a.picture, a.sample, a.shown)
+        } else {
         let quiet_start = Instant::now();
         let quiet = screen.wait_for_quiet(Duration::from_secs(60));
         run.metrics.quiet_ms += quiet_start.elapsed().as_millis() as u64;
@@ -1838,15 +1990,13 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
             }
             run.news.clear();
         }
-        if session.thousandths {
-            picture.size = (1000.0, 1000.0);
-            words.push_str(&format!("{} X and Y run from 0 to 1000 across and down the picture:", picture.about));
-        } else {
-            words.push_str(&format!("{} The picture is {}x{}:", picture.about, picture.size.0, picture.size.1));
-        }
-        picture.encode(run.metrics)?;
+        let first = run.metrics.rounds == 0 && run.steps == 0 && matches!(screen, Screen::Mac);
+        let at = send_round(session, desk, screen, words, &mut picture, &sample, page, first, run.metrics)?;
+        (picture, sample, at)
+        };
+        let page = at.page.clone();
         let shown = run.steps;
-        match run.look(session, words, &picture, keep_waits)? {
+        match run.listen(session, &picture, keep_waits, at)? {
             Reply::Retry => {
                 // Each Session owns its own pipe and receiver. No delayed line
                 // from the previous model can reach this loop.
@@ -1970,6 +2120,7 @@ pub async fn live_run(app: AppHandle, engine: String, model: String, effort: Opt
             }
             desk.stop.store(false, SeqCst);
             *running = Some((id, conversation.clone()));
+            RUNS.fetch_add(1, SeqCst);
         }
         if let Ok(mut added) = desk.added.lock() {
             added.clear();
@@ -2042,6 +2193,185 @@ pub async fn live_warm(engine: String, model: String, effort: Option<String>) ->
     tauri::async_runtime::spawn_blocking(move || {
         let mut slot = MAC.session.lock().map_err(|e| e.to_string())?;
         ready(&mut slot, Engine::named(&engine), &model, effort.as_deref().unwrap_or_default(), MAC.instructions).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Requests begun, of any kind: a head start that waited while one began is too late.
+static RUNS: AtomicU64 = AtomicU64::new(0);
+/// The newest head start that was called off. They're numbered by whoever asks, in the
+/// order of asking, so one that's called off before it has begun never begins.
+static CALLED_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// Where asking ahead is done: the Mac's screen, by the two that open at once. Opening one
+/// of the others takes a round of its own, and that's what calling one off would cost.
+fn asks_ahead(engine: Engine) -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("GEORGE_LEGACY_SCREEN").is_none() && !matches!(engine, Engine::Acp(_))
+}
+
+/// The session with nothing on its way, as a request would find it.
+fn at_rest<'a>(slot: &'a mut Option<Session>, desk: &Desk, engine: Engine, model: &str, effort: &str) -> Result<&'a mut Session, String> {
+    if slot.as_ref().is_some_and(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS) {
+        *slot = None;
+    }
+    let session = ready(slot, engine, model, effort, desk.instructions)?;
+    if session.tokens > MOST_TOKENS {
+        session.fresh_thread()?;
+    }
+    Ok(session)
+}
+
+/// What was asked ahead is of no use. Its answer is still on the way, so the session goes
+/// with it, and a new one is opened in its place while there's time.
+fn drop_ahead(slot: &mut Option<Session>) {
+    let again = slot.as_ref().map(|s| (s.engine, s.model.clone(), s.effort.clone(), s.instructions));
+    *slot = None;
+    if let Some((engine, model, effort, instructions)) = again {
+        *slot = Session::open(engine, &model, &effort, instructions).ok();
+    }
+}
+
+/// The user has begun to speak. Sending a picture takes longer than anything else in a
+/// round, so the screen goes to the model now: when the words are known, it has it.
+#[tauri::command]
+pub async fn live_glance(engine: String, model: String, effort: Option<String>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || glance(Engine::named(&engine), &model, effort.as_deref().unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn glance(engine: Engine, model: &str, effort: &str) -> Result<bool, String> {
+    let (screen, desk) = (Screen::Mac, &MAC);
+    if !asks_ahead(engine) || std::env::var_os("GEORGE_NO_GLANCE").is_some() || !pointer::controller_pointer_permission(false) {
+        return Ok(false);
+    }
+    // Something is at work on the screen, or about to be: it comes first.
+    if desk.running.lock().map_or(true, |r| r.is_some()) || desk.ahead.lock().map_or(true, |a| a.is_some()) {
+        return Ok(false);
+    }
+    let Ok(mut slot) = desk.session.try_lock() else { return Ok(false) };
+    let session = at_rest(&mut slot, desk, engine, model, effort)?;
+    if !guard::wait_for_quiet(Duration::ZERO) {
+        return Ok(false);
+    }
+    let mut measures = Measures::default();
+    let at = now_ms();
+    let (mut picture, sample) = Observer { screen: &screen, started: at, metrics: &mut measures }.snapshot()?;
+    // Never a page about access or money: that one is shown only if the user agrees.
+    if act::is_guarded(&screen.address()) {
+        return Ok(false);
+    }
+    // It has this very screen already, from the last thing said.
+    if let Ok(mut held) = desk.glance.lock() {
+        if let Some(g) = held.as_mut().filter(|g| g.serial == session.serial && g.picture.size == picture.size && g.picture.origin == picture.origin && g.sample.close(&sample)) {
+            g.at = at;
+            return Ok(true);
+        }
+        *held = None;
+    }
+    // What it's told to write is a command that does nothing: if it's ever written again in
+    // answer to the request, the screen is simply looked at once more.
+    let words = format!(
+        "The user has begun to speak to you, and what they ask comes in the next message. This is the screen meanwhile, sent now so that you have it by then. There is nothing to do yet, so write only: wait 1\n{} The picture is {}x{}:",
+        picture.about, picture.size.0, picture.size.1
+    );
+    picture.encode(&mut measures)?;
+    let began = Instant::now();
+    let id = session.show(&words, &picture)?;
+    // No request waits longer than this behind a picture that isn't getting through.
+    if !session.hear_out(id, Duration::from_millis(2500)) {
+        crate::note("live: the screen sent ahead wasn't taken in, so that session is closed");
+        *slot = None;
+        return Ok(false);
+    }
+    crate::note(&format!("live: screen sent ahead, {} KB, read in {} ms", picture.data.len() / 1024, began.elapsed().as_millis()));
+    picture.data = Vec::new();
+    let serial = session.serial;
+    if let Ok(mut held) = desk.glance.lock() {
+        *held = Some(Glance { serial, picture, sample, at });
+    }
+    Ok(true)
+}
+
+/// What's been said so far reads as a whole request, though the user may yet go on. The
+/// model is asked now; nothing it answers is read, let alone done, until the request itself
+/// comes. If more is said first, it's called off. Says whether it was asked.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn live_ahead(token: u64, engine: String, model: String, effort: Option<String>, conversation: String, text: String, before: String, missed: String, memory: Option<String>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ask_ahead(token, Engine::named(&engine), &model, effort.as_deref().unwrap_or_default(), conversation, text, &before, &missed, memory.as_deref().unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask_ahead(token: u64, engine: Engine, model: &str, effort: &str, conversation: String, text: String, before: &str, missed: &str, memory: &str) -> Result<bool, String> {
+    let (screen, desk) = (Screen::Mac, &MAC);
+    let called_off = || CALLED_OFF.load(SeqCst) >= token;
+    let busy = || desk.running.lock().map_or(true, |r| r.is_some());
+    let runs = RUNS.load(SeqCst);
+    if !asks_ahead(engine) || std::env::var_os("GEORGE_NO_AHEAD").is_some() || called_off() || busy() || !pointer::controller_pointer_permission(false) {
+        return Ok(false);
+    }
+    // A picture on its way ahead of this is waited for: it's what this is about.
+    let mut slot = desk.session.lock().map_err(|e| e.to_string())?;
+    if called_off() || busy() || RUNS.load(SeqCst) != runs {
+        return Ok(false);
+    }
+    // One from before that nobody came for.
+    if desk.ahead.lock().map_err(|e| e.to_string())?.take().is_some() {
+        drop_ahead(&mut slot);
+    }
+    let session = at_rest(&mut slot, desk, engine, model, effort)?;
+    if !guard::wait_for_quiet(Duration::ZERO) {
+        return Ok(false);
+    }
+    let mut measures = Measures::default();
+    let (mut picture, sample) = Observer { screen: &screen, started: now_ms(), metrics: &mut measures }.snapshot()?;
+    let page = screen.address();
+    if act::is_guarded(&page) {
+        return Ok(false);
+    }
+    let words = opening_words(session.conversation != conversation, before, missed, memory, &text, &screen);
+    session.conversation = conversation.clone();
+    let shown = send_round(session, desk, &screen, words, &mut picture, &sample, page, true, &mut measures)?;
+    let serial = session.serial;
+    *desk.ahead.lock().map_err(|e| e.to_string())? = Some(Ahead { token, conversation, text, serial, picture, sample, shown, measures });
+    crate::note("live: asked ahead of the end of speech");
+    // Called off while it was being sent.
+    if called_off() && desk.ahead.lock().map_err(|e| e.to_string())?.take().is_some() {
+        drop_ahead(&mut slot);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// More was said after all, or it turned out to be something else: what was asked ahead is
+/// called off. `token` says which; with none, whatever there is.
+#[tauri::command]
+pub async fn live_ahead_cancel(token: Option<u64>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(token) = token {
+            CALLED_OFF.fetch_max(token, SeqCst);
+        }
+        let desk = &MAC;
+        // Nothing there: the request it was for may well be at work by now.
+        if desk.ahead.lock().map_or(true, |a| a.is_none()) {
+            return Ok(());
+        }
+        let mut slot = desk.session.lock().map_err(|e| e.to_string())?;
+        let mut held = desk.ahead.lock().map_err(|e| e.to_string())?;
+        if !held.as_ref().is_some_and(|a| token.map_or(true, |t| a.token <= t)) {
+            return Ok(());
+        }
+        *held = None;
+        drop(held);
+        drop_ahead(&mut slot);
+        crate::note("live: more was said, so what was asked ahead was called off");
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?

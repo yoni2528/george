@@ -266,6 +266,35 @@ export function missedByLive(conversation: Conversation): string {
   return since.some((m) => m.role === "assistant" && messageText(m).trim()) ? since.map(lineOf).filter(Boolean).join("\n").slice(-4_000) : "";
 }
 
+/** Words the user had selected when they spoke, for the live loop to know of. */
+const selectedNote = (from?: FrontContext) => (from?.selected ? ` (selected on the screen, not the user's words: ${JSON.stringify(from.selected.slice(0, 600))})` : "");
+
+/** The live loop's session as the settings have it now; null where there isn't one. */
+export function liveSession(): { engine: HarnessId; model: string; effort: string } | null {
+  const st = useStore.getState();
+  const { harness, models, efforts } = st.settings;
+  return WINDOWS || !usesLive(st) ? null : { engine: harness, model: models[harness] ?? "", effort: efforts?.[harness] ?? "" };
+}
+
+/** What the live loop would be asked for these words, said now in the open chat: to the
+ *  letter what sending them asks, so that a head start on them is taken up when they're
+ *  sent. Null when they wouldn't go to it as they are. Nothing is added to the chat. */
+export function liveArgs(text: string, from?: FrontContext): Record<string, unknown> | null {
+  const body = text.trim();
+  const st = useStore.getState();
+  const session = liveSession();
+  const conversation = st.conversations.find((c) => c.id === st.activeId);
+  if (!body || !session || !conversation || st.running[conversation.id] || shortcutRequest(body) !== undefined) return null;
+  return {
+    ...session,
+    conversation: conversation.id,
+    text: body + selectedNote(from),
+    before: soFar(conversation),
+    missed: missedByLive(conversation),
+    memory: recall(body),
+  };
+}
+
 /** Send a message in the open conversation, starting one if there isn't any. */
 export async function sendMessage(
   text: string,
@@ -413,7 +442,7 @@ export async function sendMessage(
         effort: settings.efforts?.[harness] ?? "",
         id: turnId,
         conversation: conversationId,
-        text: note + body + (options.from?.selected ? ` (selected on the screen, not the user's words: ${JSON.stringify(options.from.selected.slice(0, 600))})` : ""),
+        text: note + body + selectedNote(options.from),
         shortcut: shortcut ?? null,
         before: shortcut ? "" : soFar(conversation),
         missed: shortcut ? "" : missedByLive(conversation),
