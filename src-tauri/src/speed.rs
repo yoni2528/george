@@ -23,6 +23,7 @@ pub struct Measures {
     pub first_token_ms: u64,
     pub replies: usize,
     pub unchanged: usize,
+    pub early_done: usize,
     pub legacy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shortcut_verified_us: Option<u64>,

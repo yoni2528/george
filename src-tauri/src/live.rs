@@ -1408,7 +1408,7 @@ impl Run<'_> {
     }
 
     /// Send one picture and carry out what comes back, line by line as it's written.
-    fn look(&mut self, session: &mut Session, text: String, picture: &Picture, keep_waits: bool) -> Result<Reply, String> {
+    fn look(&mut self, session: &mut Session, text: String, picture: &Picture, shown: &Sample, keep_waits: bool) -> Result<Reply, String> {
         let asked = Instant::now();
         let began = now_ms();
         let page = self.screen.address();
@@ -1425,6 +1425,9 @@ impl Run<'_> {
         // After a failure or the user's hand, the rest of this reply no longer fits.
         let mut skipping = false;
         let mut commands = 0;
+        // A click, a drag or a tab may have missed: whether it took shows only on the screen.
+        let mut pointed = false;
+        let timeouts = self.metrics.open_timeout;
         let mut reader = Reader::default();
         let mut prose: Vec<String> = Vec::new();
         // A page being written is shown as it comes; one cut short goes with this reply.
@@ -1539,6 +1542,28 @@ impl Run<'_> {
                             self.news.push(format!("“{text}” isn't a command, so it and anything after it weren't done. Write plain command lines only, such as click 420,280"));
                             skipping = true;
                         }
+                        // Said in the reply that did the work. Everything before it was carried
+                        // out, or this wouldn't be reached, so a look by the model would only say
+                        // the same a whole round later. What may have missed is checked here: an
+                        // app that didn't come, and a pointer that moved nothing on the screen.
+                        Heard::Do(Line::Done(reply)) if commands > 0 && fast_mac && !self.stopped() => {
+                            waits.take();
+                            let came = self.metrics.open_timeout == timeouts;
+                            let navigation = self.unsettled;
+                            if came && (!pointed || self.observer().settled(Some(shown), navigation).is_ok_and(|(_, now)| !now.similar(shown))) {
+                                self.metrics.early_done += 1;
+                                let more = if written.is_empty() || tagged { String::new() } else { format!("\n{written}") };
+                                self.send(json!({ "type": "delta", "text": format!("{reply}{more}") }));
+                                written.clear();
+                                replying = !tagged;
+                                skipping = tagged;
+                                outcome = Some(Reply::Done);
+                            } else {
+                                // It's looked at again, as if done hadn't been written.
+                                skipping = true;
+                            }
+                            continue;
+                        }
                         // Said before seeing what those commands did: it has to look first.
                         Heard::Do(Line::Done(_)) if commands > 0 => {
                             self.news.push("You wrote done before seeing the result, so it wasn't said. If this picture shows it finished, write done; if not, put it right".into());
@@ -1578,6 +1603,7 @@ impl Run<'_> {
                                 if self.stopped() { return Ok(Reply::Stopped); }
                             }
                             commands += 1;
+                            pointed |= matches!(command, Line::Click { .. } | Line::Drag(..) | Line::Tab(_) | Line::Confirm { .. });
                             // Showing something takes nothing from the user's hands.
                             let shows = matches!(command, Line::Draw { .. } | Line::Erase | Line::Undo(_) | Line::Cut(..) | Line::Page(..));
                             if !shows && self.screen.touched_since(began) {
@@ -1821,7 +1847,7 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         }
         picture.encode(run.metrics)?;
         let shown = run.steps;
-        match run.look(session, words, &picture, keep_waits)? {
+        match run.look(session, words, &picture, &sample, keep_waits)? {
             Reply::Retry => {
                 // Each Session owns its own pipe and receiver. No delayed line
                 // from the previous model can reach this loop.
@@ -1845,7 +1871,9 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
                 // Something said in the meantime still wants doing.
                 if desk.added.lock().is_ok_and(|a| a.is_empty()) {
                     let mut ended = Ended::now();
-                    if added.is_empty() && allowed.is_empty() && !run.stopped() && !screen.touched_since(run.started) {
+                    // A route is kept only when the page it ends at was seen. Done in the
+                    // reply that did the work, it wasn't.
+                    if run.steps == shown && added.is_empty() && allowed.is_empty() && !run.stopped() && !screen.touched_since(run.started) {
                         ended.route = run.trail.finish(&page).filter(|steps| steps.last().is_some_and(|last| navigation::visible(last)));
                     }
                     ended.at = now_ms();
