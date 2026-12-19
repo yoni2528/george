@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "george"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",

@@ -1,6 +1,6 @@
 [package]
 name = "george"
-version = "0.2.8"
+version = "0.2.9"
 description = "George: a personal assistant on top of Claude Code and Codex"
 edition = "2021"
 license = "MIT"
