@@ -2252,9 +2252,8 @@ fn glance(engine: Engine, model: &str, effort: &str) -> Result<bool, String> {
     }
     let Ok(mut slot) = desk.session.try_lock() else { return Ok(false) };
     let session = at_rest(&mut slot, desk, engine, model, effort)?;
-    if !guard::wait_for_quiet(Duration::ZERO) {
-        return Ok(false);
-    }
+    // Taken whether or not the user's hand is on the mouse, since nothing is done with it
+    // here. If the hand moves after this, the picture isn't used.
     let mut measures = Measures::default();
     let at = now_ms();
     let (mut picture, sample) = Observer { screen: &screen, started: at, metrics: &mut measures }.snapshot()?;

@@ -174,6 +174,8 @@ export function summary(r: Request): Record<string, unknown> {
     end: r.end,
     ms: {
       ...handsTiming(r.speech, overAt),
+      // From the last sound said to the first thing done: what the user feels as the wait.
+      stepAfterSpeech: steps.length && r.speech?.endAt !== undefined && r.speech.quietMs !== undefined ? Math.min(...steps.map((s) => s.from)) - r.speech.endAt + r.speech.quietMs : undefined,
       talking: r.speech?.upAt && r.speech.upAt - r.speech.downAt,
       transcribe: r.speech?.upAt && r.speech.textAt && r.speech.textAt - r.speech.upAt,
       toAgent: r.sentAt && r.sentAt - ready,
