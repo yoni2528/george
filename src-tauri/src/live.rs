@@ -1667,6 +1667,14 @@ impl Run<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
+            // In front isn't on the screen yet: an app is in front before its window is
+            // drawn, and a picture taken then shows the model nothing new, so it asks to
+            // wait and a whole round goes on that. Its window is what's waited for.
+            if !url && !self.metrics.legacy && cfg!(target_os = "macos") && local::front_app() != before {
+                while local::front_window_centre().is_none() && since.elapsed() < Duration::from_millis(1200) && !self.stopped() {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
             self.metrics.open_ms += since.elapsed().as_millis() as u64;
         }
         let (status, detail) = match &outcome {
