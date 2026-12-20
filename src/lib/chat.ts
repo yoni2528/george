@@ -463,6 +463,8 @@ export async function sendMessage(
         // The agent picks up in the same answer. It saw none of this, so it's told.
         if (ended.added.length) toAgent += `\n${ended.added.join("\n")}`;
         if (ended.did.length) toAgent += `\n\n[Already done on the ${options.phone ? "phone's" : `${COMPUTER}'s`} screen for this request, so don't do it again: ${JSON.stringify(ended.did)}]`;
+        // These notes are in English whatever the user speaks, and the answer followed them.
+        toAgent += "\n\n[Answer the user in the language they asked in.]";
         agentTook = true;
         useStore.getState().patchMessage(conversationId, answer.id, (m) => ({ ...m, by: undefined }));
       }

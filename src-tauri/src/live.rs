@@ -1250,6 +1250,50 @@ fn agreed(app: &AppHandle, what: &str, label: &str) -> Result<(), String> {
 
 const CHANGED: &str = "the screen changed while the user was asked, so it wasn't done. Look again";
 const TERMINAL: &str = "that's a terminal, and typing there runs commands. Write agent instead";
+#[cfg(target_os = "macos")]
+const TERMINAL_KEYS: &str = "that's a terminal. One thing is done there: text COMMAND, then confirm key return WHAT. For anything else write agent";
+
+/// A command for Terminal is typed at a prompt of its own and left there: see
+/// `local::terminal_type`. Any other terminal is the agent's.
+#[cfg(target_os = "macos")]
+fn terminal_text(bundle: &str, words: &str) -> Result<String, String> {
+    if bundle != "com.apple.terminal" {
+        return Err(TERMINAL.into());
+    }
+    local::terminal_type(words).map(|()| words.to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn terminal_text(_: &str, _: &str) -> Result<String, String> {
+    Err(TERMINAL.into())
+}
+
+/// Return in a terminal runs the command George typed there and nothing else, and only
+/// once the user has been shown those very words and said yes. Never on a clock: a
+/// command can do anything a payment or a deletion can. `what` is the model's line on it.
+#[cfg(target_os = "macos")]
+fn terminal_return(app: &AppHandle, what: &str) -> Result<String, String> {
+    let Some(command) = local::terminal_waiting() else {
+        return Err("no command of yours is waiting at that prompt. Type it first with text, one line, or write agent".into());
+    };
+    let said: String = what.chars().take(70).collect();
+    let shown = if said.trim().is_empty() { format!("Run “{command}” ({})", local::front_app()) } else { format!("{} (“{command}”, {})", said.trim(), local::front_app()) };
+    if !confirm::ask(app, &shown, true) {
+        // Not left at the prompt, where the user's next Return would run it.
+        let _ = local::terminal_settle(false);
+        return Err(NO.into());
+    }
+    local::terminal_settle(true).map(|()| command).map_err(|_| CHANGED.to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn terminal_return(_: &AppHandle, _: &str) -> Result<String, String> {
+    Err(TERMINAL.into())
+}
+
+/// Whether a key is Return by itself.
+#[cfg(target_os = "macos")]
+fn is_return(combo: &str) -> bool {
+    matches!(combo.trim().to_lowercase().as_str(), "return" | "enter")
+}
 
 /// Carry one command out. The answer says what was done, for the model and the chat.
 fn carry_out(app: &AppHandle, line: &Line, picture: &Picture) -> Result<String, String> {
@@ -1299,7 +1343,7 @@ fn carry_out(app: &AppHandle, line: &Line, picture: &Picture) -> Result<String, 
         Line::Confirm { at: None, what } => {
             let focus = local::focus();
             if act::is_terminal(&focus.bundle) {
-                return Err(TERMINAL.into());
+                return terminal_return(app, what);
             }
             agreed(app, &format!("{what} ({})", local::front_app()), "")?;
             if local::focus() != focus {
@@ -1332,7 +1376,7 @@ fn carry_out(app: &AppHandle, line: &Line, picture: &Picture) -> Result<String, 
             }
             let focus = local::focus();
             if act::is_terminal(&focus.bundle) {
-                return Err(TERMINAL.into());
+                return terminal_text(&focus.bundle, words);
             }
             if focus.bundle == "app.george.desktop" {
                 return Err("that's George's own window".into());
@@ -1351,6 +1395,10 @@ fn carry_out(app: &AppHandle, line: &Line, picture: &Picture) -> Result<String, 
                 return Err("that's George's own window".into());
             }
             if act::is_terminal(&focus.bundle) {
+                // Return there is asked about, whether or not the model thought to ask.
+                #[cfg(target_os = "macos")]
+                return if is_return(combo) { terminal_return(app, "") } else { Err(TERMINAL_KEYS.into()) };
+                #[cfg(not(target_os = "macos"))]
                 return Err(TERMINAL.into());
             }
             if let Some(what) = act::key_is_final(&local::front_app(), &focus, combo) {
@@ -1852,7 +1900,7 @@ impl Run<'_> {
         }
         let outcome = self.screen.carry_out(self.app, line, picture);
         if outcome.is_err() { self.trail.cancel(); }
-        self.unsettled |= matches!(line, Line::Open(_) | Line::Tab(_) | Line::Wait(_)) || matches!(line, Line::Key(k) if k.ends_with("return") || k.ends_with("enter"));
+        self.unsettled |= matches!(line, Line::Open(_) | Line::Tab(_) | Line::Wait(_) | Line::Confirm { at: None, .. }) || matches!(line, Line::Key(k) if k.ends_with("return") || k.ends_with("enter"));
         // An app that was opened isn't there the same instant; what follows is meant for it.
         if let (Some(before), Ok(_)) = (before, &outcome) {
             let since = Instant::now();

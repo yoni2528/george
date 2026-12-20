@@ -313,9 +313,221 @@ pub async fn local_run(app: tauri::AppHandle, action: Action) -> Result<String, 
     .map_err(|e| e.to_string())?
 }
 
+/* ── One command in a terminal ── */
+
+/// The longest command that's typed for the user to agree to: all of it has to be read in
+/// the bar before it runs.
+#[cfg(target_os = "macos")]
+const MOST_COMMAND: usize = 140;
+
+/// Whether this may be typed at a terminal's prompt: one line, short enough to read whole.
+#[cfg(target_os = "macos")]
+pub fn one_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        Err("there's nothing to type".into())
+    } else if command.contains("\\n") || command.chars().any(char::is_control) {
+        Err("in a terminal a new line runs what's typed. One line only: join commands with &&".into())
+    } else if command.chars().count() > MOST_COMMAND {
+        Err("that's too long for the user to read before it runs. Write agent instead".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// The folder a terminal's window says it's in ("file://my-mac.local/Users/me/My%20work/"),
+/// if there is such a folder. Only ever a folder: Terminal runs a file it's given.
+#[cfg(target_os = "macos")]
+pub fn folder_of(document: &str) -> Option<String> {
+    let rest = document.strip_prefix("file://")?;
+    // What's before the first slash is the computer's name, when there is one.
+    let path = &rest[rest.find('/')?..];
+    // %20 and the like, as bytes: a folder's name may be in any language.
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut left = path.bytes();
+    while let Some(byte) = left.next() {
+        if byte == b'%' {
+            let hex = [left.next()?, left.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    let folder = String::from_utf8(bytes).ok()?;
+    std::path::Path::new(&folder).is_dir().then_some(folder)
+}
+
+#[cfg(target_os = "macos")]
+const TERMINAL_APP: &str = "com.apple.terminal";
+
+/// What was typed at a prompt for the user to agree to, and what had the keyboard then.
+#[cfg(target_os = "macos")]
+struct Typed {
+    command: String,
+    into: os::Holder,
+    at: std::time::Instant,
+}
+#[cfg(target_os = "macos")]
+static TYPED: std::sync::Mutex<Option<Typed>> = std::sync::Mutex::new(None);
+
+/// Type one command at a prompt of Terminal's, and leave it there unrun: `terminal_settle`
+/// runs it, once the user has read it and agreed. It's typed in a window of its own, opened
+/// for it in the folder the window in front is in, so the letters can't land in a program
+/// that's running there, where each one may be a command by itself.
+#[cfg(target_os = "macos")]
+pub fn terminal_type(command: &str) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    one_command(command)?;
+    let mut typed = TYPED.lock().map_err(|e| e.to_string())?;
+    if typed.as_ref().is_some_and(|t| os::holder().is_some_and(|now| now == t.into)) {
+        return Err("a command of yours is already waiting at that prompt. Send it with confirm key return first".into());
+    }
+    *typed = None;
+    let before = os::holder();
+    let folder = folder_of(&os::front_document()).unwrap_or_else(home_dir);
+    if folder.is_empty() || !os::open_with("Terminal", &folder) {
+        return Err("couldn't open a new terminal window. Write agent instead".into());
+    }
+    // The new window has the keyboard once something other than before has it, in
+    // Terminal, and still has it a moment later.
+    let since = Instant::now();
+    let mut seen: Option<os::Holder> = None;
+    let into = loop {
+        std::thread::sleep(Duration::from_millis(60));
+        let now = os::holder().filter(|now| before.as_ref() != Some(now) && os::focus().bundle == TERMINAL_APP);
+        match (seen.take(), now) {
+            (Some(was), Some(now)) if was == now => break now,
+            (_, now) => seen = now,
+        }
+        if since.elapsed() > Duration::from_secs(3) {
+            return Err("the new terminal window didn't come up, so nothing was typed. Write agent instead".into());
+        }
+    };
+    // Its shell is still starting. Typed too soon the words still arrive, but are shown twice.
+    std::thread::sleep(Duration::from_millis(300));
+    if os::holder().as_ref() != Some(&into) {
+        return Err("the keyboard moved away from the new terminal window, so nothing was typed".into());
+    }
+    desktop::type_text(command)?;
+    *typed = Some(Typed { command: command.to_string(), into, at: Instant::now() });
+    Ok(())
+}
+
+/// The command of George's that's waiting at a prompt, if the keyboard is still where it
+/// was typed. Nothing else in a terminal is ever sent off by George.
+#[cfg(target_os = "macos")]
+pub fn terminal_waiting() -> Option<String> {
+    let typed = TYPED.lock().ok()?;
+    let waiting = typed.as_ref()?;
+    (waiting.at.elapsed() < std::time::Duration::from_secs(120) && os::holder().is_some_and(|now| now == waiting.into)).then(|| waiting.command.clone())
+}
+
+/// The user has answered: run what's waiting, or take it off the prompt.
+#[cfg(target_os = "macos")]
+pub fn terminal_settle(run: bool) -> Result<(), String> {
+    let waiting = TYPED.lock().map_err(|e| e.to_string())?.take();
+    let Some(waiting) = waiting else { return Err("nothing is waiting at that prompt".into()) };
+    if !os::holder().is_some_and(|now| now == waiting.into) {
+        return Err("the keyboard has moved to something else since, so nothing was run".into());
+    }
+    press_combo(if run { "return" } else { "ctrl+u" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_one_readable_line_is_typed_in_a_terminal() {
+        assert!(one_command("aws login").is_ok());
+        assert!(one_command("cd ~/projects/shop && npm run dev").is_ok());
+        assert!(one_command("  ").is_err());
+        // The two ways a second line can come: the model's own mark for one, and a real one.
+        assert!(one_command("echo one\\necho two").is_err());
+        assert!(one_command("echo one\necho two").is_err());
+        assert!(one_command("echo \u{3}").is_err());
+        assert!(one_command(&"x".repeat(MOST_COMMAND)).is_ok());
+        assert!(one_command(&"x".repeat(MOST_COMMAND + 1)).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_terminals_folder_is_read_from_what_its_window_says() {
+        let here = std::env::temp_dir().join("george folder ב");
+        std::fs::create_dir_all(&here).unwrap();
+        let path = here.to_string_lossy().into_owned();
+        let coded: String = path.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'/' { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        assert_eq!(folder_of(&format!("file://{coded}")), Some(path.clone()));
+        assert_eq!(folder_of(&format!("file://my-mac.local{coded}")), Some(path.clone()));
+        // Not a folder: a file there would be run by Terminal, and a page isn't a place.
+        let file = here.join("run.command");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(folder_of(&format!("file://{}", file.to_string_lossy().replace(' ', "%20"))), None);
+        assert_eq!(folder_of("file:///no/such/folder/"), None);
+        assert_eq!(folder_of("https://example.com/"), None);
+        assert_eq!(folder_of("file://%zz"), None);
+        assert_eq!(folder_of(""), None);
+        std::fs::remove_dir_all(&here).unwrap();
+    }
+
+    /// Opens real Terminal windows and types in them, so it's run by hand with nobody at the
+    /// keyboard: cargo test --lib a_command_is_typed_at_a_new_prompt -- --ignored --nocapture
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn a_command_is_typed_at_a_new_prompt_and_run_only_on_a_yes() {
+        use std::time::Duration;
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let was_in_front = os::front_app();
+        assert!(os::open_app("Terminal"));
+        wait(1500);
+        assert_eq!(os::focus().bundle, TERMINAL_APP, "Terminal isn't in front: is this allowed to see the screen?");
+        let before = os::holder();
+
+        // Typed, in a window of its own, and not run.
+        terminal_type("echo not-$((40+2))-run").expect("typed");
+        let first = os::holder().expect("something has the keyboard");
+        assert!(before.as_ref() != Some(&first), "the keyboard is where it was");
+        assert_eq!(terminal_waiting().as_deref(), Some("echo not-$((40+2))-run"));
+        wait(700);
+        println!("--- the new window, after typing ---\n{}", first.text());
+        assert!(first.text().contains("echo not-$((40+2))-run"), "it isn't in the new window");
+        assert!(!first.text().contains("not-42-run"), "it ran");
+        // Nothing more is typed on top of it.
+        assert!(terminal_type("echo again").is_err());
+        // The user says no: it comes off the prompt, and there's nothing left to send.
+        terminal_settle(false).expect("taken off");
+        assert!(terminal_waiting().is_none());
+        assert!(terminal_settle(true).is_err());
+        wait(400);
+        assert!(!first.text().contains("not-42-run"), "it ran");
+
+        // Typed again, in another new window, and this time the user says yes.
+        terminal_type("echo did-$((40+2))-run").expect("typed");
+        let second = os::holder().expect("something has the keyboard");
+        assert!(second != first, "it's the same window as before");
+        terminal_settle(true).expect("sent");
+        wait(900);
+        println!("--- the second window, after Return ---\n{}", second.text());
+        assert!(second.text().contains("did-42-run"), "it didn't run");
+
+        // Both windows are closed again, and only they.
+        for window in [second, first] {
+            for _ in 0..20 {
+                if os::holder().as_ref() == Some(&window) {
+                    break;
+                }
+                wait(100);
+            }
+            if os::holder().as_ref() == Some(&window) {
+                press_combo("cmd+w").unwrap();
+                wait(500);
+            }
+        }
+        if !was_in_front.is_empty() {
+            os::bring_up(&was_in_front);
+        }
+    }
 
     #[test]
     fn part_of_a_name_opens_an_app_only_when_one_fits() {

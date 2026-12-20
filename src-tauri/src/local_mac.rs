@@ -203,23 +203,70 @@ pub fn typing_is_secret() -> bool {
     unsafe { IsSecureEventInputEnabled() }
 }
 
-/// The address of the page in the front window, when it's a browser's. Empty otherwise.
-pub fn front_address() -> String {
+/// What the front window says it shows: a page's address in a browser, the folder it's in
+/// for a terminal. Empty if it doesn't say.
+pub fn front_document() -> String {
     unsafe {
         let system = AXUIElementCreateSystemWide();
         if system.is_null() {
             return String::new();
         }
-        let mut address = String::new();
+        let mut document = String::new();
         if let Some(app) = ax_value(system, "AXFocusedApplication") {
             if let Some(window) = ax_value(app, "AXFocusedWindow") {
-                address = ax_text(window, "AXDocument");
+                document = ax_text(window, "AXDocument");
                 CFRelease(window);
             }
             CFRelease(app);
         }
         CFRelease(system);
-        if address.starts_with("http") { address } else { String::new() }
+        document
+    }
+}
+
+/// The address of the page in the front window, when it's a browser's. Empty otherwise.
+pub fn front_address() -> String {
+    let address = front_document();
+    if address.starts_with("http") { address } else { String::new() }
+}
+
+/// Whatever has the keyboard, kept so that it can be told from what has it later. Two
+/// windows of one app answer to the same names; this tells them apart.
+pub struct Holder(CfRef);
+// It's only compared and let go of, which any thread may do.
+unsafe impl Send for Holder {}
+impl Drop for Holder {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+impl PartialEq for Holder {
+    fn eq(&self, other: &Self) -> bool {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFEqual(a: CfRef, b: CfRef) -> u8;
+        }
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
+#[cfg(test)]
+impl Holder {
+    /// The text in it, as a screen reader would get it.
+    pub fn text(&self) -> String {
+        unsafe { ax_text(self.0, "AXValue") }
+    }
+}
+
+pub fn holder() -> Option<Holder> {
+    unsafe {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+        let element = ax_value(system, "AXFocusedUIElement");
+        CFRelease(system);
+        element.map(Holder)
     }
 }
 
