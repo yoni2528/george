@@ -30,6 +30,8 @@ pub struct Measures {
     pub ahead_ms: u64,
     /// Rounds asked with words alone, the picture having been sent while the user spoke.
     pub glanced: usize,
+    /// Requests begun after an earlier start on them was called off, the user having gone on speaking.
+    pub called_off: usize,
     pub jpeg_bytes: u64,
     pub legacy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

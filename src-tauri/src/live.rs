@@ -10,8 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -35,6 +35,11 @@ const MOST_PICTURES: usize = 40;
 /// new one. Past this it starts afresh: half an hour of work at three times the size
 /// came to ten million tokens.
 const MOST_TOKENS: u64 = 30_000;
+/// A Claude session past that goes on until another has been made ready, but not past this.
+const FAR_TOO_MANY_TOKENS: u64 = 45_000;
+/// How long a request waits for a picture that's being sent ahead on the session it
+/// needs. Having it read saves the request about this much; waiting longer loses.
+const GLANCE_GRACE_MS: u64 = 350;
 
 const INSTRUCTIONS: &str = if cfg!(windows) { include_str!("live_windows.txt") } else { include_str!("live_mac.txt") };
 
@@ -125,8 +130,21 @@ struct Session {
     thousandths: bool,
     /// Which one it is, of all that were opened: a picture sent to another is no use to it.
     serial: u64,
+    /// When an answer of its was called off: nothing it wrote then was done, and what it's
+    /// asked next says so.
+    cut_off: Option<Instant>,
 }
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// How an answer nobody reads came to its end.
+#[derive(PartialEq)]
+enum End {
+    Came,
+    /// Not in the time there was for it. It's still on its way.
+    Late,
+    /// The session can't be asked anything more.
+    Broke,
+}
 
 /// A round on its way to the model: the picture, or words about one it has.
 struct Shown {
@@ -172,10 +190,33 @@ struct Desk {
     instructions: &'static str,
     ahead: Mutex<Option<Ahead>>,
     glance: Mutex<Option<Glance>>,
+    /// A session made ready to take over from one that's grown too long.
+    spare: Mutex<Option<Session>>,
+    /// Since when a request has been waiting for the session; 0 when none is.
+    wanted: AtomicU64,
 }
 
 const fn desk(instructions: &'static str) -> Desk {
-    Desk { session: Mutex::new(None), added: Mutex::new(Vec::new()), running: Mutex::new(None), stop: AtomicBool::new(false), instructions, ahead: Mutex::new(None), glance: Mutex::new(None) }
+    Desk { session: Mutex::new(None), added: Mutex::new(Vec::new()), running: Mutex::new(None), stop: AtomicBool::new(false), instructions, ahead: Mutex::new(None), glance: Mutex::new(None), spare: Mutex::new(None), wanted: AtomicU64::new(0) }
+}
+
+impl Desk {
+    /// The session, for a request. A picture being sent ahead on it is told that it's
+    /// wanted, and doesn't keep the request long.
+    fn session_for_request(&self) -> Result<MutexGuard<'_, Option<Session>>, String> {
+        let _ = self.wanted.compare_exchange(0, now_ms(), SeqCst, SeqCst);
+        let slot = self.session.lock().map_err(|e| e.to_string());
+        self.wanted.store(0, SeqCst);
+        slot
+    }
+
+    /// How long a request has waited for the session, in milliseconds.
+    fn waited(&self) -> u64 {
+        match self.wanted.load(SeqCst) {
+            0 => 0,
+            since => now_ms().saturating_sub(since),
+        }
+    }
 }
 static MAC: Desk = desk(INSTRUCTIONS);
 static PHONE: Desk = desk(PHONE_INSTRUCTIONS);
@@ -318,7 +359,7 @@ impl Session {
                 }
             }
         });
-        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false, serial: SERIAL.fetch_add(1, SeqCst) };
+        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false, serial: SERIAL.fetch_add(1, SeqCst), cut_off: None };
         if engine == Engine::Codex {
             session.call("initialize", json!({ "clientInfo": { "name": "george", "title": "George", "version": env!("CARGO_PKG_VERSION") } }))?;
             session.write(&json!({ "jsonrpc": "2.0", "method": "initialized" }))?;
@@ -408,15 +449,57 @@ impl Session {
         }
     }
 
-    /// Let an answer nobody needs run to its end. False if it didn't end in time.
-    fn hear_out(&mut self, id: u64, most: Duration) -> bool {
+    /// Let an answer nobody needs run to its end, for as long as there's time: `hurry`
+    /// says when there's none left.
+    fn hear_out(&mut self, id: u64, most: Duration, hurry: impl Fn() -> bool) -> End {
         let since = Instant::now();
-        while since.elapsed() < most {
-            match self.from.recv_timeout(Duration::from_millis(50)) {
+        while since.elapsed() < most && !hurry() {
+            match self.from.recv_timeout(Duration::from_millis(25)) {
                 Ok(event) => {
                     self.refuse(&event);
                     for news in self.understand(&event, id) {
                         match news {
+                            News::Tokens(tokens) => self.tokens = tokens,
+                            News::Over => return End::Came,
+                            News::Failed(_) => return End::Broke,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return End::Broke,
+            }
+        }
+        End::Late
+    }
+
+    /// Stop an answer nobody will read, and keep the session: closing one and opening
+    /// another costs the next request a second, and what was said so far. An answer that's
+    /// over already needs nothing. One on its way is cut, which ends it within a few
+    /// milliseconds: tried on Claude, before its first word and in the middle of it. False
+    /// if its end never came, and then the session is no use.
+    fn stop_answer(&mut self, id: u64, most: Duration) -> bool {
+        let since = Instant::now();
+        let (mut turn, mut cut) = (String::new(), false);
+        loop {
+            let event = if cut {
+                self.from.recv_timeout(Duration::from_millis(25)).map_err(|e| e == RecvTimeoutError::Disconnected)
+            } else {
+                self.from.try_recv().map_err(|e| e == TryRecvError::Disconnected)
+            };
+            match event {
+                Ok(event) => {
+                    self.refuse(&event);
+                    for news in self.understand(&event, id) {
+                        match news {
+                            // Codex names its turn only once it has begun, and can't be cut before.
+                            News::Turn(named) => {
+                                let late = cut && turn.is_empty();
+                                turn = named;
+                                if late {
+                                    self.cut(&turn);
+                                }
+                            }
                             News::Tokens(tokens) => self.tokens = tokens,
                             News::Over => return true,
                             News::Failed(_) => return false,
@@ -424,11 +507,15 @@ impl Session {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(true) => return false,
+                Err(false) if !cut => {
+                    cut = true;
+                    self.cut(&turn);
+                }
+                Err(false) if since.elapsed() >= most => return false,
+                Err(false) => {}
             }
         }
-        false
     }
 
     /// Cut the answer being written short. Its end is still announced.
@@ -609,6 +696,14 @@ fn claude_news(event: &Value) -> Vec<News> {
         "result" => vec![News::Used(chat::claude_usage(event)), News::Over],
         _ => vec![],
     }
+}
+
+/// Whether an address is at the site that was asked for. Sites answer under www, or send
+/// on to a page of their own, and waiting for the very address that was written took a
+/// second and then another round, each time.
+fn same_site(address: &str, asked: &str) -> bool {
+    let site = |s: &str| s.split("://").nth(1).unwrap_or(s).split(['/', '?', '#']).next().unwrap_or_default().trim_start_matches("www.").to_ascii_lowercase();
+    !site(address).is_empty() && site(address) == site(asked)
 }
 
 /// The user's own words on a single line: a line of its own starting "User:" is how the
@@ -1764,14 +1859,18 @@ impl Run<'_> {
             while local::front_app() == before && !self.stopped() {
                 if old_address.as_ref().is_some_and(|old| {
                     let current = local::front_address();
-                    current != *old && matches!(line, Line::Open(name) if current.trim_end_matches('/') == name.trim_end_matches('/'))
+                    current != *old && matches!(line, Line::Open(name) if same_site(&current, name))
                 }) || (!url && !self.metrics.legacy && cfg!(target_os = "macos")
                     && matches!(line, Line::Open(name) if name.eq_ignore_ascii_case(navigation::app_name(&before)))
                     && local::front_window_centre().is_some()) {
                     break;
                 }
                 if since.elapsed() >= Duration::from_millis(1200) {
-                    self.metrics.open_timeout += 1;
+                    // An app that didn't come is looked for again. An address is with the
+                    // browser either way, however long its site takes to answer.
+                    if !url {
+                        self.metrics.open_timeout += 1;
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(40));
@@ -1890,28 +1989,28 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         return Err("George needs the Accessibility permission to use the mouse and keyboard.".into());
     }
     let desk = screen.desk();
-    let mut slot = desk.session.lock().map_err(|e| e.to_string())?;
+    let mut slot = desk.session_for_request()?;
     let opened = Instant::now();
     // Asked ahead, while the user was still speaking: if that was this very request, its
-    // answer is already on the way. If it was anything else, that answer is still coming,
-    // and the session it's coming on goes with it.
+    // answer is already on the way. If it was anything else, that answer is called off.
     let wanted = if effort.is_empty() { "low" } else { effort };
     let mut ahead = desk.ahead.lock().ok().and_then(|mut a| a.take());
-    if let Some(a) = &ahead {
+    if let Some(a) = ahead.take() {
         let same = matches!(screen, Screen::Mac) && a.conversation == conversation && a.text == text
             && slot.as_mut().is_some_and(|s| s.serial == a.serial && s.engine == engine && s.model == model && s.effort == wanted && s.alive());
-        if !same {
+        if same {
+            ahead = Some(a);
+        } else {
             crate::note("live: what was asked ahead wasn't this request");
-            *slot = None;
-            ahead = None;
+            call_off(&mut slot, desk, a);
         }
     }
-    // A conversation grown too long starts over; for Claude that's a new session.
-    if ahead.is_none() && slot.as_ref().is_some_and(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS) {
-        *slot = None;
+    // A conversation grown too long starts over; for Claude that's another session.
+    if ahead.is_none() {
+        renew(&mut slot, desk);
     }
     let session = ready(&mut slot, engine, model, effort, desk.instructions)?;
-    if ahead.is_none() && session.tokens > MOST_TOKENS {
+    if ahead.is_none() && session.engine != Engine::Claude && session.tokens > MOST_TOKENS {
         session.fresh_thread()?;
     }
     let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false, metrics, trail: navigation::Trail::default() };
@@ -1919,7 +2018,14 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
     let _ = events.send(json!({ "type": "sent", "at": now_ms(), "bootMs": if boot > 50 { Some(boot) } else { None } }));
     let prompt = |fresh: bool| opening_words(fresh, before, missed, memory, text, screen);
     // What was asked ahead opened with these words already.
-    let mut opening = if ahead.is_some() { String::new() } else { prompt(session.conversation != conversation) };
+    let mut opening = String::new();
+    if ahead.is_none() {
+        if let Some(note) = went_on(session) {
+            run.metrics.called_off += 1;
+            opening.push_str(note);
+        }
+        opening.push_str(&prompt(session.conversation != conversation));
+    }
     session.conversation = conversation.to_string();
     let mut keep_waits = asks_to_wait(text);
     let mut last: Option<Sample> = None;
@@ -1942,6 +2048,7 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
             run.metrics.jpeg_us += a.measures.jpeg_us;
             run.metrics.jpeg_bytes += a.measures.jpeg_bytes;
             run.metrics.glanced += a.measures.glanced;
+            run.metrics.called_off += a.measures.called_off;
             (a.picture, a.sample, a.shown)
         } else {
         let quiet_start = Instant::now();
@@ -2148,17 +2255,8 @@ pub async fn live_run(app: AppHandle, engine: String, model: String, effort: Opt
         if let Ok(mut running) = desk.running.lock() {
             *running = None;
         }
-        // Grown too long: the next one is made ready now, so the next request doesn't
-        // wait for it.
-        std::thread::spawn(move || {
-            if let Ok(mut slot) = desk.session.try_lock() {
-                if let Some(old) = slot.as_ref().filter(|s| s.tokens > MOST_TOKENS) {
-                    let (engine, model, effort, instructions) = (old.engine, old.model.clone(), old.effort.clone(), old.instructions);
-                    *slot = None;
-                    *slot = Session::open(engine, &model, &effort, instructions).ok();
-                }
-            }
-        });
+        // Grown too long: the next one is made ready now, so that no request waits for it.
+        std::thread::spawn(move || make_ready(desk));
         ended
     })
     .await
@@ -2212,19 +2310,97 @@ fn asks_ahead(engine: Engine) -> bool {
 
 /// The session with nothing on its way, as a request would find it.
 fn at_rest<'a>(slot: &'a mut Option<Session>, desk: &Desk, engine: Engine, model: &str, effort: &str) -> Result<&'a mut Session, String> {
-    if slot.as_ref().is_some_and(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS) {
-        *slot = None;
-    }
+    renew(slot, desk);
     let session = ready(slot, engine, model, effort, desk.instructions)?;
-    if session.tokens > MOST_TOKENS {
+    if session.engine != Engine::Claude && session.tokens > MOST_TOKENS {
         session.fresh_thread()?;
     }
     Ok(session)
 }
 
-/// What was asked ahead is of no use. Its answer is still on the way, so the session goes
-/// with it, and a new one is opened in its place while there's time.
+/// A Claude session grown too long gives way to the one made ready for that. With none
+/// ready it goes on a while yet: a new one's first answer is its slowest, and no request
+/// should be the one that waits for it.
+fn renew(slot: &mut Option<Session>, desk: &Desk) {
+    let Some((engine, model, effort, tokens)) = slot.as_ref().filter(|s| s.engine == Engine::Claude && s.tokens > MOST_TOKENS).map(|s| (s.engine, s.model.clone(), s.effort.clone(), s.tokens)) else { return };
+    let spare = desk.spare.try_lock().ok().and_then(|mut spare| if spare.as_mut().is_some_and(|s| s.engine == engine && s.model == model && s.effort == effort && s.alive()) { spare.take() } else { None });
+    if spare.is_none() && tokens <= FAR_TOO_MANY_TOKENS {
+        return;
+    }
+    if spare.is_some() {
+        crate::note(&format!("live: the session had grown to {tokens} tokens, and the one made ready takes over"));
+    }
+    // Closing one takes a moment, which nobody should wait for.
+    let old = std::mem::replace(slot, spare);
+    std::thread::spawn(move || drop(old));
+}
+
+/// The session in use has grown too long: another is opened beside it, and gives its first
+/// answer now, to no one. The next request finds it ready.
+fn make_ready(desk: &'static Desk) {
+    let Some((engine, model, effort, instructions, tokens)) = desk.session.try_lock().ok().and_then(|slot| slot.as_ref().map(|s| (s.engine, s.model.clone(), s.effort.clone(), s.instructions, s.tokens))) else { return };
+    // The others start a conversation over in the session they have.
+    if engine != Engine::Claude {
+        if let Ok(mut slot) = desk.session.try_lock() {
+            if slot.as_ref().is_some_and(|s| s.tokens > MOST_TOKENS) {
+                *slot = None;
+                *slot = Session::open(engine, &model, &effort, instructions).ok();
+            }
+        }
+        return;
+    }
+    // Someone else is at it already.
+    let Ok(mut spare) = desk.spare.try_lock() else { return };
+    if spare.as_mut().is_some_and(|s| s.engine == engine && s.model == model && s.effort == effort && s.alive()) {
+        return;
+    }
+    // One made for a model that's no longer the one in use.
+    *spare = None;
+    if tokens <= MOST_TOKENS {
+        return;
+    }
+    let began = Instant::now();
+    let Ok(mut new) = Session::open(engine, &model, &effort, instructions) else { return };
+    let Ok(id) = new.say("Nothing is asked of you yet. Write only: wait 1") else { return };
+    if new.hear_out(id, Duration::from_secs(20), || false) == End::Came {
+        crate::note(&format!("live: a new session was made ready in {} ms", began.elapsed().as_millis()));
+        *spare = Some(new);
+    }
+}
+
+/// What a request opens with when the answer before it was called off. The first was tried
+/// on the model, with the user going on to say more, to change their mind, and to finish a
+/// word: three of three were then done whole and from the start. The second is for the rare
+/// call-off that nothing followed.
+const WENT_ON: &str = "The user went on speaking: what you were just asked was only the start of what they say, and nothing you wrote in answer to it was carried out. This is all of it:\n";
+const LEFT_ASIDE: &str = "What you were asked before this was called off, and nothing you wrote in answer to it was carried out. Leave it aside.\n";
+
+fn went_on(session: &mut Session) -> Option<&'static str> {
+    session.cut_off.take().map(|at| if at.elapsed() < Duration::from_secs(15) { WENT_ON } else { LEFT_ASIDE })
+}
+
+/// What was asked ahead is of no use. Its answer is stopped and the session kept, with the
+/// conversation and the picture it has: what's said next can go to it as words alone. Only
+/// if the answer can't be stopped does the session go with it.
+fn call_off(slot: &mut Option<Session>, desk: &Desk, ahead: Ahead) {
+    // Asked of a session that's gone since: the answer went with it.
+    if !slot.as_ref().is_some_and(|s| s.serial == ahead.serial) {
+        return;
+    }
+    let stopped = slot.as_mut().is_some_and(|s| s.alive() && s.stop_answer(ahead.shown.id, Duration::from_millis(1500)));
+    let Some(session) = slot.as_mut().filter(|_| stopped) else { return drop_ahead(slot) };
+    session.cut_off = Some(Instant::now());
+    let Ahead { serial, mut picture, sample, shown, .. } = ahead;
+    picture.data = Vec::new();
+    if let Ok(mut held) = desk.glance.lock() {
+        *held = Some(Glance { serial, picture, sample, at: shown.began });
+    }
+}
+
+/// The session goes, with whatever is on its way to it, and a new one is opened in its
+/// place while there's time.
 fn drop_ahead(slot: &mut Option<Session>) {
+    crate::note("live: an answer couldn't be stopped, so that session is closed");
     let again = slot.as_ref().map(|s| (s.engine, s.model.clone(), s.effort.clone(), s.instructions));
     *slot = None;
     if let Some((engine, model, effort, instructions)) = again {
@@ -2278,11 +2454,20 @@ fn glance(engine: Engine, model: &str, effort: &str) -> Result<bool, String> {
     picture.encode(&mut measures)?;
     let began = Instant::now();
     let id = session.show(&words, &picture)?;
-    // No request waits longer than this behind a picture that isn't getting through.
-    if !session.hear_out(id, Duration::from_millis(2500)) {
-        crate::note("live: the screen sent ahead wasn't taken in, so that session is closed");
-        *slot = None;
-        return Ok(false);
+    // With nobody waiting it has its time. Once a request wants the session it has a moment
+    // more, and then its answer is stopped: the request sends a picture of its own, on this
+    // same session. Closing the session here cost a request three seconds, and one fifteen.
+    match session.hear_out(id, Duration::from_secs(4), || desk.waited() > GLANCE_GRACE_MS) {
+        End::Came => {}
+        End::Late if session.stop_answer(id, Duration::from_millis(1500)) => {
+            crate::note(&format!("live: the screen sent ahead wasn't read after {} ms, so it was left", began.elapsed().as_millis()));
+            return Ok(false);
+        }
+        _ => {
+            crate::note("live: the screen sent ahead wasn't taken in, so that session is closed");
+            *slot = None;
+            return Ok(false);
+        }
     }
     crate::note(&format!("live: screen sent ahead, {} KB, read in {} ms", picture.data.len() / 1024, began.elapsed().as_millis()));
     picture.data = Vec::new();
@@ -2315,14 +2500,15 @@ fn ask_ahead(token: u64, engine: Engine, model: &str, effort: &str, conversation
     if !asks_ahead(engine) || std::env::var_os("GEORGE_NO_AHEAD").is_some() || called_off() || busy() || !pointer::controller_pointer_permission(false) {
         return Ok(false);
     }
-    // A picture on its way ahead of this is waited for: it's what this is about.
-    let mut slot = desk.session.lock().map_err(|e| e.to_string())?;
+    // A picture on its way ahead of this is waited for a moment: it's what this is about.
+    let mut slot = desk.session_for_request()?;
     if called_off() || busy() || RUNS.load(SeqCst) != runs {
         return Ok(false);
     }
     // One from before that nobody came for.
-    if desk.ahead.lock().map_err(|e| e.to_string())?.take().is_some() {
-        drop_ahead(&mut slot);
+    let unclaimed = desk.ahead.lock().map_err(|e| e.to_string())?.take();
+    if let Some(old) = unclaimed {
+        call_off(&mut slot, desk, old);
     }
     let session = at_rest(&mut slot, desk, engine, model, effort)?;
     if !guard::wait_for_quiet(Duration::ZERO) {
@@ -2334,16 +2520,25 @@ fn ask_ahead(token: u64, engine: Engine, model: &str, effort: &str, conversation
     if act::is_guarded(&page) {
         return Ok(false);
     }
-    let words = opening_words(session.conversation != conversation, before, missed, memory, &text, &screen);
+    let mut words = String::new();
+    if let Some(note) = went_on(session) {
+        measures.called_off += 1;
+        words.push_str(note);
+    }
+    words.push_str(&opening_words(session.conversation != conversation, before, missed, memory, &text, &screen));
     session.conversation = conversation.clone();
     let shown = send_round(session, desk, &screen, words, &mut picture, &sample, page, true, &mut measures)?;
     let serial = session.serial;
     *desk.ahead.lock().map_err(|e| e.to_string())? = Some(Ahead { token, conversation, text, serial, picture, sample, shown, measures });
     crate::note("live: asked ahead of the end of speech");
     // Called off while it was being sent.
-    if called_off() && desk.ahead.lock().map_err(|e| e.to_string())?.take().is_some() {
-        drop_ahead(&mut slot);
-        return Ok(false);
+    if called_off() {
+        let sent = desk.ahead.lock().map_err(|e| e.to_string())?.take();
+        if let Some(sent) = sent {
+            call_off(&mut slot, desk, sent);
+            crate::note("live: more was said, so what was asked ahead was called off");
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -2366,9 +2561,9 @@ pub async fn live_ahead_cancel(token: Option<u64>) -> Result<(), String> {
         if !held.as_ref().is_some_and(|a| token.map_or(true, |t| a.token <= t)) {
             return Ok(());
         }
-        *held = None;
+        let Some(ahead) = held.take() else { return Ok(()) };
         drop(held);
-        drop_ahead(&mut slot);
+        call_off(&mut slot, desk, ahead);
         crate::note("live: more was said, so what was asked ahead was called off");
         Ok(())
     })
@@ -2543,6 +2738,155 @@ mod tests {
         assert_eq!(counts_in_thousandths("click 750,251\n"), Some(true));
         assert_eq!(counts_in_thousandths("click 400,250"), None);
         assert_eq!(counts_in_thousandths("I can't see a picture"), None);
+    }
+
+    #[test]
+    fn a_site_is_the_same_under_www_and_on_any_page_of_it() {
+        assert!(same_site("https://www.youtube.com/", "https://youtube.com"));
+        assert!(same_site("https://youtube.com/feed/subscriptions?x=1", "https://www.youtube.com/"));
+        assert!(same_site("https://HeyGeorge.online", "https://heygeorge.online/"));
+        assert!(!same_site("https://accounts.google.com/signin", "https://youtube.com"));
+        assert!(!same_site("", "https://youtube.com"));
+        assert!(!same_site("chrome://newtab/", "https://youtube.com"));
+    }
+
+    /// A session whose model is `cat`: what's written to it comes back on `seen`, and what
+    /// it's to say is sent on `say`.
+    #[cfg(unix)]
+    fn pretend() -> (Session, std::sync::mpsc::Sender<Value>, Receiver<String>) {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let complaint = chat::listen_for_complaints(&mut child);
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (say, from) = channel();
+        let (written, seen) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if written.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let session = Session { engine: Engine::Claude, model: String::new(), effort: "low".into(), instructions: "", complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false, serial: 1, cut_off: None };
+        (session, say, seen)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_that_is_over_is_not_cut() {
+        let (mut session, say, seen) = pretend();
+        say.send(json!({ "type": "assistant", "message": { "usage": { "input_tokens": 7 } } })).unwrap();
+        say.send(json!({ "type": "result", "is_error": false, "subtype": "success" })).unwrap();
+        assert!(session.stop_answer(0, Duration::from_millis(300)));
+        assert_eq!(session.tokens, 7);
+        assert!(seen.recv_timeout(Duration::from_millis(150)).is_err(), "nothing was written to it");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_on_its_way_is_cut_and_the_session_kept() {
+        let (mut session, say, seen) = pretend();
+        say.send(json!({ "type": "stream_event", "event": { "delta": { "text": "click 4" } } })).unwrap();
+        // It answers the cut as Claude does: the answer ends there, with an error of that kind.
+        std::thread::spawn(move || {
+            let cut = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cut.contains("interrupt"), "{cut}");
+            say.send(json!({ "type": "result", "is_error": true, "subtype": "error_during_execution" })).unwrap();
+        });
+        assert!(session.stop_answer(0, Duration::from_millis(1500)));
+        assert!(session.alive());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_that_never_ends_gives_the_session_up() {
+        let (mut session, _say, _seen) = pretend();
+        let began = Instant::now();
+        assert!(!session.stop_answer(0, Duration::from_millis(200)));
+        assert!(began.elapsed() < Duration::from_millis(600));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_nobody_needs_is_heard_out_until_there_is_no_time() {
+        let (mut session, say, _seen) = pretend();
+        let began = Instant::now();
+        assert!(session.hear_out(0, Duration::from_secs(5), || began.elapsed() > Duration::from_millis(120)) == End::Late);
+        assert!(began.elapsed() < Duration::from_millis(400));
+        say.send(json!({ "type": "result", "is_error": false, "subtype": "success" })).unwrap();
+        assert!(session.hear_out(0, Duration::from_secs(5), || false) == End::Came);
+        say.send(json!({ "type": "result", "is_error": true, "subtype": "error_max_turns", "result": "no" })).unwrap();
+        assert!(session.hear_out(0, Duration::from_secs(5), || false) == End::Broke);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_called_off_answer_is_told_of_once() {
+        let (mut session, _say, _seen) = pretend();
+        assert!(went_on(&mut session).is_none());
+        session.cut_off = Some(Instant::now());
+        assert_eq!(went_on(&mut session), Some(WENT_ON));
+        assert!(went_on(&mut session).is_none());
+        session.cut_off = Instant::now().checked_sub(Duration::from_secs(60));
+        assert_eq!(went_on(&mut session), Some(LEFT_ASIDE));
+    }
+
+    /// Against the model itself, as George reaches it: an answer stopped, and the session
+    /// asked again. `GEORGE_PICTURE=screen.jpg cargo test --lib real_call_off -- --ignored --nocapture`,
+    /// with a picture of a 1512x982 screen that has Export and Settings on it.
+    #[test]
+    #[ignore]
+    fn real_call_off() {
+        let model = std::env::var("GEORGE_TRY_MODEL").unwrap_or_default();
+        let picture = Picture { #[cfg(target_os = "macos")] raw: None, data: std::fs::read(std::env::var("GEORGE_PICTURE").unwrap()).unwrap(), origin: (0.0, 0.0), points: (1512.0, 982.0), size: (1512.0, 982.0), about: String::new() };
+        let mut session = Session::open(Engine::Claude, &model, "low", INSTRUCTIONS).unwrap();
+        let about = "In front: Google Chrome. Pointer at 700,400.";
+        let glance = format!("The user has begun to speak to you, and what they ask comes in the next message. This is the screen meanwhile, sent now so that you have it by then. There is nothing to do yet, so write only: wait 1\n{about} The picture is 1512x982:");
+        let tail = format!("{about} The user has finished speaking, and that last line is what they ask now. Carry it out on the screen in the picture above, which is 1512x982 and hasn't changed. Commands only, as always.");
+        fn answer(session: &mut Session, id: u64) -> (String, u128) {
+            let (asked, mut said, mut first) = (Instant::now(), String::new(), 0);
+            loop {
+                let event = session.from.recv_timeout(Duration::from_secs(40)).unwrap();
+                for news in session.understand(&event, id) {
+                    match news {
+                        News::Words(words) => {
+                            if first == 0 { first = asked.elapsed().as_millis(); }
+                            said.push_str(&words);
+                        }
+                        News::Tokens(n) => session.tokens = n,
+                        News::Failed(e) => panic!("{e}"),
+                        News::Over => return (said, first),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // A picture sent ahead with no time to be read: it's left, and the session goes on.
+        let began = Instant::now();
+        let id = session.show(&glance, &picture).unwrap();
+        assert!(session.hear_out(id, Duration::from_secs(4), || began.elapsed() > Duration::from_millis(200)) == End::Late);
+        let cut = Instant::now();
+        assert!(session.stop_answer(id, Duration::from_millis(1500)));
+        println!("a picture sent ahead was left after 200 ms, and stopping its answer took {:?}", cut.elapsed());
+        let id = session.show(&format!("User: תלחץ על Export\n{about} The picture is 1512x982:"), &picture).unwrap();
+        let (said, first) = answer(&mut session, id);
+        println!("the request after it: first word {first} ms, {} tokens: {said:?}", session.tokens);
+        assert!(said.contains("click"));
+        // Read in time, then a request asked ahead and called off, and the whole of it after.
+        let began = Instant::now();
+        let id = session.show(&glance, &picture).unwrap();
+        assert!(session.hear_out(id, Duration::from_secs(8), || false) == End::Came);
+        println!("a picture sent ahead was read in {:?}", began.elapsed());
+        let id = session.say(&format!("User: תיכנס\n{tail}")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let cut = Instant::now();
+        assert!(session.stop_answer(id, Duration::from_millis(1500)));
+        println!("what was asked ahead was stopped in {:?}", cut.elapsed());
+        let id = session.say(&format!("{WENT_ON}User: תיכנס להגדרות\n{tail}")).unwrap();
+        let (said, first) = answer(&mut session, id);
+        println!("the whole request: first word {first} ms, {} tokens: {said:?}", session.tokens);
+        assert!(said.contains("click"));
+        assert!(session.alive());
     }
 
     #[test]
