@@ -5,6 +5,7 @@ export const RUST: Record<string, string> = {
   "It stopped with an error.": "זה נעצר עם שגיאה.",
   "Claude Code isn't installed.": "Claude Code לא מותקן.",
   "Codex isn't installed.": "Codex לא מותקן.",
+  "Cursor CLI isn't installed.": "Cursor CLI לא מותקן.",
   "It stopped while starting up.": "זה נעצר בזמן ההפעלה.",
   "Codex didn't open a conversation.": "Codex לא פתח שיחה.",
   "The agent didn't start.": "הסוכן לא הופעל.",

@@ -1,4 +1,4 @@
-export type HarnessId = "claude" | "codex" | "grok" | "gemini" | "opencode";
+export type HarnessId = "claude" | "codex" | "grok" | "gemini" | "opencode" | "cursor";
 
 export interface TextPart {
   kind: "text";

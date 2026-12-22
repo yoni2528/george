@@ -60,6 +60,8 @@ struct Live {
     /// When it last said anything, and the last of what it complained about on stderr.
     heard: Arc<AtomicU64>,
     complaint: Complaint,
+    /// Cursor ACP has no system-prompt parameter, so its first prompt carries George's instructions.
+    need_instructions: bool,
 }
 
 pub(crate) type Complaint = Arc<Mutex<Vec<String>>>;
@@ -118,7 +120,7 @@ pub struct Turn {
     id: String,
     /// The conversation it belongs to: its agent is kept for the next message.
     conversation: String,
-    /// "claude", "codex", "grok", "gemini" or "opencode".
+    /// "claude", "codex", "grok", "gemini", "opencode" or "cursor".
     harness: String,
     text: String,
     /// The harness's own id for this conversation, once it has one.
@@ -197,6 +199,9 @@ pub(crate) fn explain(harness: &str, error: &str) -> String {
     if harness == "claude" && any(&["invalid api key", "invalid x-api-key", "credit balance is too low"]) {
         return format!("Anthropic didn't take the API key George has. Change or remove it in Settings, Assistant. ({})", error.trim());
     }
+    if harness == "cursor" && any(&["invalid api key", "api key is invalid", "unauthorized user api key"]) {
+        return format!("Cursor didn't take the API key George has. Change or remove it in Settings, Assistant. ({})", error.trim());
+    }
     if any(&["not logged in", "/login", "no_credential", "not authenticated", "authentication required", "auth_required", "unauthorized", "401", "token has expired", "token expired", "refresh token", "log in again", "sign in again"]) {
         return crate::sys::worded(&format!("{name} isn't signed in on this Mac. Open Terminal, run `{command}` and sign in. Then send the message again."));
     }
@@ -263,7 +268,7 @@ pub(crate) fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<(), St
 
 /// Where files make programs run by themselves. Without full access the agent may edit
 /// the user's files, but not these: it would be full access by another door.
-const OFF_LIMITS: &[&str] = &["AppData", "Library", "Applications", "bin", ".local", ".config", ".ssh", ".claude", ".codex", ".george/bin", ".git-hooks"];
+const OFF_LIMITS: &[&str] = &["AppData", "Library", "Applications", "bin", ".local", ".config", ".ssh", ".claude", ".codex", ".cursor", ".george/bin", ".git-hooks"];
 
 fn limits() -> Value {
     let mut deny: Vec<String> = OFF_LIMITS.iter().map(|dir| format!("Edit(~/{dir}/**)")).collect();
@@ -290,7 +295,7 @@ fn give_up_on_hanging(child: &Child) -> Arc<AtomicBool> {
     opened_in_time
 }
 
-/// Grok, Gemini or OpenCode, with this conversation's session open.
+/// Grok, Gemini, OpenCode or Cursor CLI, with this conversation's session open.
 fn start_acp(cli: Cli, turn: &Turn) -> Result<(Child, ChildStdin, BufReader<ChildStdout>, String), String> {
     let cwd = turn.cwd();
     let opening = acp::Opening {
@@ -310,7 +315,7 @@ fn start_acp(cli: Cli, turn: &Turn) -> Result<(Child, ChildStdin, BufReader<Chil
         write_line(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         answer_to(&mut stdout, id)
     };
-    let opened = acp::initialize(&mut call).and_then(|_| acp::begin(cli, &mut call, &opening));
+    let opened = acp::initialize(cli, &mut call).and_then(|_| acp::begin(cli, &mut call, &opening));
     opened_in_time.store(true, SeqCst);
     match opened {
         Ok(session) => Ok((child, stdin, stdout, session)),
@@ -734,7 +739,7 @@ fn agent_for<'a>(live: &'a mut HashMap<String, Live>, key: &str, turn: &Turn) ->
         let heard = Arc::new(AtomicU64::new(crate::now_ms()));
         let sink = Arc::new(Mutex::new(None));
         follow(stdout, sink.clone(), heard.clone());
-        live.insert(key.to_string(), Live { child, stdin: Arc::new(Mutex::new(stdin)), signature, sink, used: Instant::now(), born: Instant::now(), thread, next_id: 10, serial: SERIAL.fetch_add(1, SeqCst), heard, complaint });
+        live.insert(key.to_string(), Live { child, stdin: Arc::new(Mutex::new(stdin)), signature, sink, used: Instant::now(), born: Instant::now(), thread, next_id: 10, serial: SERIAL.fetch_add(1, SeqCst), heard, complaint, need_instructions: turn.harness == "cursor" && !turn.instructions.is_empty() });
     }
     live.get_mut(key).ok_or_else(|| "The agent didn't start.".to_string())
 }
@@ -774,10 +779,16 @@ fn carry(turns: &Turns, turn: &Turn, key: &str, events: &Channel<Value>) -> Resu
         agent.used = Instant::now();
         agent.heard.store(crate::now_ms(), SeqCst);
         let (message, reader) = if let Some(cli) = Cli::named(&turn.harness) {
+            let text = if agent.need_instructions {
+                agent.need_instructions = false;
+                format!("[Instructions for this session:\n{}\n]\n\n{}", turn.instructions, turn.text)
+            } else {
+                turn.text.clone()
+            };
             agent.next_id += 1;
             (
                 json!({ "jsonrpc": "2.0", "id": agent.next_id, "method": "session/prompt",
-                        "params": { "sessionId": agent.thread, "prompt": [{ "type": "text", "text": turn.text }] } }),
+                        "params": { "sessionId": agent.thread, "prompt": [{ "type": "text", "text": text }] } }),
                 Reader::Acp(AcpReader::new(cli, agent.next_id, agent.thread.clone(), turn.full_access, agent.stdin.clone())),
             )
         } else if turn.codex() {
@@ -1032,6 +1043,12 @@ mod tests {
         assert!(explain("claude", "error: unknown option '--replay-user-messages'").contains("claude update"));
         assert_eq!(explain("claude", "You've hit your limit"), "You've hit your limit");
         assert!(explain("claude", "Invalid API key · Fix external API key").contains("Settings, Assistant"));
+        assert!(explain("cursor", "Authentication required").contains("cursor-agent login"));
+        assert!(explain("cursor", "error: unknown option '--trust'").contains("cursor-agent update"));
+        for msg in ["Invalid API key", "API key is invalid", "Unauthorized User API key"] {
+            let out = explain("cursor", msg);
+            assert!(out.contains("Cursor") && out.contains("Settings, Assistant"), "{msg} -> {out}");
+        }
     }
 
     #[test]

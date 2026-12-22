@@ -121,6 +121,8 @@ struct Session {
     tokens: u64,
     /// It says where things are in thousandths of the picture, not in its pixels.
     thousandths: bool,
+    /// Cursor ACP has no system-prompt parameter, so the first prompt of a thread carries instructions.
+    need_instructions: bool,
 }
 
 /// What goes with one screen: the Mac's, or a phone's. Each can be worked on its own.
@@ -277,14 +279,14 @@ impl Session {
                 }
             }
         });
-        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false };
+        let mut session = Session { engine, model: model.to_string(), effort: effort.to_string(), instructions, complaint, child, stdin, from, thread: String::new(), conversation: String::new(), next_id: 1, tokens: 0, thousandths: false, need_instructions: false };
         if engine == Engine::Codex {
             session.call("initialize", json!({ "clientInfo": { "name": "george", "title": "George", "version": env!("CARGO_PKG_VERSION") } }))?;
             session.write(&json!({ "jsonrpc": "2.0", "method": "initialized" }))?;
             session.fresh_thread()?;
         }
-        if let Engine::Acp(_) = engine {
-            acp::initialize(&mut |method, params| session.call(method, params))?;
+        if let Engine::Acp(cli) = engine {
+            acp::initialize(cli, &mut |method, params| session.call(method, params))?;
             session.fresh_thread()?;
             session.learn_to_point()?;
         }
@@ -337,6 +339,12 @@ impl Session {
         let image = STANDARD.encode(&picture.data);
         match self.engine {
             Engine::Acp(_) => {
+                let text = if self.need_instructions {
+                    self.need_instructions = false;
+                    format!("{}\n\n{text}", self.instructions)
+                } else {
+                    text.to_string()
+                };
                 let kind = if picture.data.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
                 self.ask("session/prompt", json!({ "sessionId": self.thread, "prompt": [{ "type": "text", "text": text }, { "type": "image", "mimeType": kind, "data": image }] }))
             }
@@ -405,6 +413,7 @@ impl Session {
             let effort = self.effort.clone();
             let opening = opening(&home, &model, &effort, self.instructions);
             self.thread = acp::begin(cli, &mut |method, params| self.call(method, params), &opening)?;
+            self.need_instructions = cli == Cli::Cursor;
             self.conversation.clear();
             self.tokens = 0;
             return Ok(());

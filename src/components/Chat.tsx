@@ -39,6 +39,7 @@ const HARNESS_NOTES: Record<HarnessId, string> = {
   grok: "Grok CLI, on your xAI account",
   gemini: "Antigravity CLI, on your Google account",
   opencode: "Any model you've set up in OpenCode",
+  cursor: "Cursor CLI, on your Cursor account",
 };
 
 function HarnessPicker() {
@@ -285,8 +286,8 @@ function ModelControls() {
     })),
     ...(model && !picked ? [{ id: model, name: model }] : []),
   ];
-  // What OpenCode's own default is, isn't known here.
-  const levels = (picked ?? (harness === "opencode" ? undefined : models[0]))?.efforts ?? [];
+  // What OpenCode's or Cursor's own default is, isn't known here.
+  const levels = (picked ?? (harness === "opencode" || harness === "cursor" ? undefined : models[0]))?.efforts ?? [];
   const effortOptions = [
     { id: "", name: t("Default"), note: t("The model's own setting") },
     ...levels.map((e) => ({ id: e, name: EFFORT_NAMES[e] ? t(EFFORT_NAMES[e][0]) : e, note: EFFORT_NAMES[e] ? t(EFFORT_NAMES[e][1]) : undefined })),

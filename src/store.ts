@@ -215,7 +215,7 @@ export const useStore = create<State>((set, get) => ({
     })),
 }));
 
-export const HARNESS_NAMES: Record<HarnessId, string> = { claude: "Claude", codex: "Codex", grok: "Grok", gemini: "Gemini", opencode: "OpenCode" };
+export const HARNESS_NAMES: Record<HarnessId, string> = { claude: "Claude", codex: "Codex", grok: "Grok", gemini: "Gemini", opencode: "OpenCode", cursor: "Cursor" };
 export const HARNESSES = Object.keys(HARNESS_NAMES) as HarnessId[];
 
 const NO_MODELS: AgentModel[] = [];
@@ -244,7 +244,7 @@ export function signedOut(s: Pick<State, "offers">, harness: HarnessId): boolean
 /** Who gets what's said, and the pictures of the screen. */
 export function companyOf(s: Pick<State, "machine" | "offers" | "settings">): string {
   const { harness } = s.settings;
-  if (harness !== "opencode") return { claude: "Anthropic", codex: "OpenAI", grok: "xAI", gemini: "Google" }[harness];
+  if (harness !== "opencode") return { claude: "Anthropic", codex: "OpenAI", grok: "xAI", gemini: "Google", cursor: "Cursor" }[harness];
   const provider = pickedModel(s, harness)?.provider;
   return provider ? t("{provider} (through OpenCode)", { provider }) : t("the company whose model OpenCode uses");
 }

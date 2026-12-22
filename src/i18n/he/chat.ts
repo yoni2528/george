@@ -6,6 +6,7 @@ export const CHAT: Record<string, string> = {
   "Grok CLI, on your xAI account": "Grok CLI, בחשבון xAI שלך",
   "Antigravity CLI, on your Google account": "Antigravity CLI, בחשבון Google שלך",
   "Any model you've set up in OpenCode": "כל מודל שהוגדר ב-OpenCode",
+  "Cursor CLI, on your Cursor account": "Cursor CLI, בחשבון Cursor שלך",
   "Not installed on this {computer}": "לא מותקן במחשב הזה",
   "Not signed in. See Settings, Assistant": "לא מחובר. אפשר להתחבר בהגדרות, עוזר",
   "Settings…": "הגדרות…",

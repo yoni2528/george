@@ -18,7 +18,7 @@ use crate::detect::data_dir;
 use crate::{chat, live, sys};
 
 /// Whose keys George can keep, by the agent that is that company's own.
-const KINDS: &[&str] = &["claude", "codex", "grok", "gemini"];
+const KINDS: &[&str] = &["claude", "codex", "grok", "gemini", "cursor"];
 
 /// A provider of Codex's that reads the key from its environment. Its own "openai" one
 /// wants the sign-in, and can't be changed.
@@ -74,6 +74,9 @@ pub fn give(cmd: &mut Command, harness: &str) {
         // It takes a key only when told to for this run; its settings file is left alone.
         "gemini" => {
             cmd.env("GEMINI_API_KEY", key).args(["--settings", r#"{"modelProvider":"gemini"}"#]);
+        }
+        "cursor" => {
+            cmd.env("CURSOR_API_KEY", key);
         }
         _ => {}
     }
@@ -153,6 +156,7 @@ pub async fn key_check(harness: String, key: Option<String>) -> Result<Checked, 
         "codex" => ("OpenAI", client.get("https://api.openai.com/v1/models").bearer_auth(key)),
         "grok" => ("xAI", client.get("https://api.x.ai/v1/models").bearer_auth(key)),
         "gemini" => ("Google", client.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1").header("x-goog-api-key", key)),
+        "cursor" => ("Cursor", client.get("https://api.cursor.com/v0/me").basic_auth(key, Some(""))),
         _ => return Err("George can't check a key for that agent.".into()),
     };
     let said = |ok, rejected, text: String| Ok(Checked { ok, rejected, text });
@@ -177,5 +181,10 @@ mod tests {
         let mut cmd = Command::new("true");
         give(&mut cmd, "no-such-agent");
         assert_eq!((cmd.get_envs().count(), cmd.get_args().count()), (0, 0));
+    }
+
+    #[test]
+    fn cursor_keys_are_supported() {
+        assert!(KINDS.contains(&"cursor"));
     }
 }

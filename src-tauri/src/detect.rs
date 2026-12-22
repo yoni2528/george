@@ -72,7 +72,7 @@ fn usual_path() -> String {
     let from_shell = shell_path();
     let base = std::env::var("PATH").unwrap_or_default();
     // VoiceMode builds its own whisper.cpp; if it's there, no need for a second one.
-    format!("{home}/.local/bin:{home}/.george/npm/bin:/opt/homebrew/bin:/usr/local/bin:{from_shell}:{base}:{home}/.opencode/bin:{home}/.grok/bin:{home}/.voicemode/services/whisper/build/bin")
+    format!("{home}/.local/bin:{home}/.george/npm/bin:/opt/homebrew/bin:/usr/local/bin:{from_shell}:{base}:{home}/.opencode/bin:{home}/.grok/bin:{home}/.cursor/bin:{home}/.voicemode/services/whisper/build/bin")
 }
 
 /// On Windows every program gets the user's PATH, as it was when they signed in. What was
@@ -82,7 +82,7 @@ fn usual_path() -> String {
     let home = home_dir();
     let base = std::env::var("PATH").unwrap_or_default();
     let (roaming, local) = (std::env::var("APPDATA").unwrap_or_default(), std::env::var("LOCALAPPDATA").unwrap_or_default());
-    format!(r"{home}\.local\bin;{home}\.george\npm;{home}\.george\whisper;{base};{roaming}\npm;{local}\agy\bin;{local}\Programs\nodejs;C:\Program Files\nodejs;{home}\.opencode\bin;{home}\.grok\bin")
+    format!(r"{home}\.local\bin;{home}\.george\npm;{home}\.george\whisper;{base};{roaming}\npm;{local}\agy\bin;{local}\Programs\nodejs;C:\Program Files\nodejs;{home}\.opencode\bin;{home}\.grok\bin;{local}\cursor-agent")
 }
 
 /// Full path of a command, if it's installed.
@@ -132,12 +132,13 @@ pub struct About {
     pub update: &'static str,
 }
 
-const AGENTS: [About; 5] = [
+const AGENTS: [About; 6] = [
     About { id: "claude", name: "Claude Code", command: "claude", sign_in: "claude", install: "curl -fsSL https://claude.ai/install.sh | bash", update: "claude update" },
     About { id: "codex", name: "Codex", command: "codex", sign_in: "codex login", install: "npm install -g @openai/codex", update: "npm install -g @openai/codex@latest" },
     About { id: "grok", name: "Grok", command: "grok", sign_in: "grok login", install: "curl -fsSL https://x.ai/cli/install.sh | bash", update: "grok update" },
     About { id: "gemini", name: "Gemini (Antigravity)", command: "agy", sign_in: "agy", install: "curl -fsSL https://antigravity.google/cli/install.sh | bash", update: "agy update" },
     About { id: "opencode", name: "OpenCode", command: "opencode", sign_in: "opencode auth login", install: "curl -fsSL https://opencode.ai/install | bash", update: "opencode upgrade" },
+    About { id: "cursor", name: "Cursor CLI", command: "cursor-agent", sign_in: "cursor-agent login", install: "curl https://cursor.com/install -fsS | bash", update: "cursor-agent update" },
 ];
 
 /// How to install each on Windows, from PowerShell.
@@ -147,6 +148,7 @@ fn on_windows(id: &str) -> &'static str {
         "codex" => "npm install -g @openai/codex",
         "grok" => "irm https://x.ai/cli/install.ps1 | iex",
         "gemini" => "irm https://antigravity.google/cli/install.ps1 | iex",
+        "cursor" => "irm 'https://cursor.com/install?win32=true' | iex",
         _ => "npm install -g opencode-ai",
     }
 }
@@ -350,7 +352,7 @@ pub async fn agent_models() -> Result<Vec<Offer>, String> {
     use crate::acp::{models, Cli};
     tauri::async_runtime::spawn_blocking(|| {
         std::thread::scope(|s| {
-            let asked: Vec<_> = [Cli::Grok, Cli::Gemini, Cli::Opencode]
+            let asked: Vec<_> = [Cli::Grok, Cli::Gemini, Cli::Opencode, Cli::Cursor]
                 .into_iter()
                 .filter(|cli| find_tool(about(cli.id()).command).is_some())
                 .map(|cli| {
@@ -376,5 +378,12 @@ mod tests {
         assert_eq!(between("Now using node v22\n@/a/bin:/b c/bin@bye", "@"), "/a/bin:/b c/bin");
         assert_eq!(between("@/a/bin /b/bin@", "@"), "/a/bin:/b/bin");
         assert_eq!(between("nothing here", "@"), "");
+    }
+
+    #[test]
+    fn cursor_cli_uses_its_own_binary_and_commands() {
+        let info = about("cursor");
+        assert_eq!((info.id, info.command, info.sign_in, info.update), ("cursor", "cursor-agent", "cursor-agent login", "cursor-agent update"));
+        assert_eq!(on_windows("cursor"), "irm 'https://cursor.com/install?win32=true' | iex");
     }
 }

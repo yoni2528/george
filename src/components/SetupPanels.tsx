@@ -143,8 +143,11 @@ function Installer({ tool, label, onDone }: { tool: "whisper" | "agent-desktop";
 type KeptKey = { set: boolean; ending: string };
 type Checked = { ok: boolean; rejected: boolean; text: string };
 
-/** Whose key each agent takes. OpenCode takes all of them. */
-const KEY_COMPANY: Record<string, string> = { claude: "Anthropic", codex: "OpenAI", grok: "xAI", gemini: "Google" };
+/** Whose key OpenCode shares with the other agents. */
+const OPENCODE_KEY_COMPANIES: Record<string, string> = { claude: "Anthropic", codex: "OpenAI", grok: "xAI", gemini: "Google" };
+
+/** Whose key each agent takes. OpenCode takes the shared ones, not Cursor. */
+const KEY_COMPANY: Record<string, string> = { ...OPENCODE_KEY_COMPANIES, cursor: "Cursor" };
 
 /** An API key of the user's own for an agent, instead of its sign-in. George keeps it on
  *  this computer and never shows it again: only how it ends. */
@@ -276,7 +279,7 @@ export function HarnessPanel() {
             {h.installed && h.id === "opencode" && (
               <>
                 <div className="hint">{t("OpenCode can use an API key from any of these. A key saved here is the same one that company's own agent uses.")}</div>
-                {Object.entries(KEY_COMPANY).map(([id, company]) => (
+                {Object.entries(OPENCODE_KEY_COMPANIES).map(([id, company]) => (
                   <ApiKey key={id} harness={id as HarnessId} company={company} bare />
                 ))}
               </>

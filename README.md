@@ -92,6 +92,7 @@ Any one of these, installed and signed in. What George does counts as use on tha
 | [Grok](https://x.ai/cli) | `grok` |
 | [Antigravity](https://antigravity.google), for Gemini | `agy` |
 | [OpenCode](https://opencode.ai) | `opencode` |
+| [Cursor CLI](https://cursor.com/cli) | `cursor-agent` |
 
 For work on the screen, Claude Sonnet and GPT-6.1 Terra have done well. Small models miss buttons.
 
@@ -233,7 +234,7 @@ The app is [Tauri](https://tauri.app): Rust underneath, React on top.
 
 The parts, under `src-tauri/src` unless said otherwise:
 
-- `chat.rs` keeps the agent running for each conversation, and `acp.rs` speaks to Grok, Gemini and OpenCode; `src/lib/chat.ts`
+- `chat.rs` keeps the agent running for each conversation, and `acp.rs` speaks to Grok, Gemini, OpenCode and Cursor CLI; `src/lib/chat.ts`
   keeps the conversations. Switch agents midway and the other is told what it missed.
 - `live.rs` does the work on the screen: a picture goes in, short lines such as `click 97,383` come
   out, and each is carried out as it arrives.
@@ -255,4 +256,4 @@ The parts, under `src-tauri/src` unless said otherwise:
 
 [MIT](LICENSE).
 
-<sub>George isn't affiliated with OpenAI, Anthropic, Google, xAI or OpenCode. Their names belong to them.</sub>
+<sub>George isn't affiliated with OpenAI, Anthropic, Google, xAI, OpenCode or Cursor. Their names belong to them.</sub>
