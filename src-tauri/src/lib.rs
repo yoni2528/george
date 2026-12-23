@@ -18,6 +18,7 @@ mod page;
 mod live;
 mod local;
 mod memory;
+mod names;
 mod navigation;
 mod phone;
 mod web;
@@ -224,6 +225,9 @@ fn put_in_tray(app: &tauri::App) -> tauri::Result<()> {
 
 pub fn run() {
     tauri::Builder::default()
+        // Left to itself, the window library takes the keyboard's raw input on Windows, and
+        // the hooks George watches with hear nothing while his own window is in front.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         // Opened again while it's running: the one that's there comes up. Two would fight
         // over the talk key, the microphone and the questions in the bar.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app.clone())))
@@ -292,6 +296,8 @@ pub fn run() {
             confirm::confirm_answer,
             confirm::confirm_shown,
             confirm::confirm_hold,
+            confirm::confirm_release,
+            confirm::confirm_writing,
             live::live_run,
             live::live_add,
             live::live_stop,
@@ -331,6 +337,10 @@ pub fn run() {
             ear::ear_stop,
             ear::ear_awake,
             ear::ear_short_command,
+            ear::ear_text,
+            names::named_there,
+            names::named_press,
+            names::names_ready,
             stt::record_start,
             stt::record_stop,
             stt::record_snapshot,
@@ -394,6 +404,8 @@ pub fn run() {
                 app.state::<whisper::Whisper>().shutdown();
                 live::close();
                 blue::rest();
+                #[cfg(target_os = "macos")]
+                local::names_no_more();
             }
         });
 }

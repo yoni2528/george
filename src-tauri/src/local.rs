@@ -16,6 +16,8 @@ mod os;
 #[cfg(windows)]
 use crate::win as os;
 
+#[cfg(target_os = "macos")]
+pub use os::{ask_for_names, names_in_front, names_no_more, tabs_of, Tab};
 pub use os::{bring_up, drag, focus, front_address, front_app, front_window_centre, learn_layout, move_to, press_at, typing_is_secret};
 
 /// The key's code on the keyboard, by the name it's called in a combo.
@@ -191,6 +193,20 @@ pub fn open_exact(name: &str) -> bool {
 /// Open an app, a well-known folder or a web address by name. Fails for a name macOS doesn't know,
 /// which is the caller's cue to hand the request to an agent instead.
 pub fn open_named(name: &str, with: &str) -> Result<String, String> {
+    open_known(name, with).or_else(|why| {
+        // Not an app: perhaps it's already open as a tab.
+        if why != NO_APP {
+            return Err(why);
+        }
+        let wanted = name.trim();
+        crate::act::switch_tab(wanted).map(|title| format!("Opened the tab {}", title.trim_end_matches(crate::act::ALREADY))).map_err(|_| format!("no app or tab called {wanted}"))
+    })
+}
+
+pub const NO_APP: &str = "no app by that name";
+
+/// An app, a folder or an address, and nothing else.
+fn open_known(name: &str, with: &str) -> Result<String, String> {
     let wanted = name.trim();
     if wanted.is_empty() || wanted.starts_with('-') {
         return Err("nothing to open".into());
@@ -211,8 +227,7 @@ pub fn open_named(name: &str, with: &str) -> Result<String, String> {
     } else if let Some((app, _)) = the_one_app(wanted, os::installed_apps()).filter(|(_, path)| sys::open(path)) {
         Ok(format!("Opened {app}"))
     } else {
-        // Not an app: perhaps it's already open as a tab.
-        crate::act::switch_tab(wanted).map(|title| format!("Opened the tab {title}")).map_err(|_| format!("no app or tab called {wanted}"))
+        Err(NO_APP.into())
     }
 }
 
@@ -267,6 +282,8 @@ pub enum Action {
     Scroll { lines: i32 },
     /// A key combo such as "cmd+t".
     Keys { combo: String },
+    /// The tab beside the open one.
+    Tab { left: bool },
     Type { text: String },
     Click { right: bool, count: i64 },
     /// `with` is the app to open a web address in; empty for the usual browser.
@@ -293,6 +310,8 @@ pub async fn local_run(app: tauri::AppHandle, action: Action) -> Result<String, 
         }
         match action {
             Action::Scroll { lines } => {
+                #[cfg(target_os = "macos")]
+                os::off_the_last_press(lines < 0);
                 // In a few steps, so the page glides instead of jumping.
                 let step = if lines > 0 { 1 } else { -1 };
                 for _ in 0..lines.unsigned_abs().min(60) {
@@ -302,6 +321,7 @@ pub async fn local_run(app: tauri::AppHandle, action: Action) -> Result<String, 
                 Ok(if lines > 0 { "Scrolled up" } else { "Scrolled down" }.to_string())
             }
             Action::Keys { combo } => press_combo(&combo).map(|()| format!("Pressed {combo}")),
+            Action::Tab { left } => crate::act::step_tab(left).map(|title| format!("Opened the tab {title}")),
             Action::Type { text } => desktop::type_text(&text).map(|()| "Typed".to_string()),
             Action::Click { right, count } => os::click_here(right, count.clamp(1, 3)).map(|()| "Clicked".to_string()),
             Action::Open { name, with } => open_named(&name, &with),

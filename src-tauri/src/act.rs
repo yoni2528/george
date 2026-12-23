@@ -284,15 +284,27 @@ pub fn is_guarded(address: &str) -> bool {
     HOSTS.contains(&host) || path.split('/').any(|part| PARTS.iter().any(|p| part.contains(p)))
 }
 
+/// Apps where a chat opens at its last message, by their bundle.
+pub fn opens_at_its_end(bundle: &str) -> bool {
+    const CHATS: &[&str] = &["whatsapp", "com.apple.mobilesms", "telegram", "tinyspeck", "discord", "signal", "messenger", "microsoft.teams", "com.anthropic.claude", "com.openai."];
+    CHATS.iter().any(|c| bundle.contains(c))
+}
+
+const BROWSERS: &[&str] = &["Google Chrome", "Safari", "Arc", "Brave Browser", "Microsoft Edge", "Firefox"];
+
 /// Bring up an open browser tab by words in its title. Says which it was.
 pub fn switch_tab(words: &str) -> Result<String, String> {
-    const BROWSERS: &[&str] = &["Google Chrome", "Safari", "Arc", "Brave Browser", "Microsoft Edge", "Firefox"];
     let wanted: Vec<String> = clean(words).to_lowercase().split_whitespace().map(str::to_string).collect();
     if wanted.is_empty() {
         return Err("no words to look for".into());
     }
+    #[cfg(target_os = "macos")]
+    if let Some(done) = switch_tab_here(words) {
+        return done;
+    }
     let (mut fits, mut open) = (Vec::new(), Vec::new());
-    for browser in BROWSERS {
+    // Asked for Safari, a PC gives Edge, and each of its tabs would be there twice.
+    for browser in BROWSERS.iter().filter(|b| cfg!(not(windows)) || **b != "Safari") {
         let Ok(window) = window_of(browser) else { continue };
         for thing in things_in(&window).into_iter().filter(|t| matches!(t.role.as_str(), "radiobutton" | "tab")) {
             let name = thing.name.to_lowercase();
@@ -315,6 +327,109 @@ pub fn switch_tab(words: &str) -> Result<String, String> {
         }
         [] => Err(format!("no open tab has \"{words}\" in its title. Open tabs: {}", open.iter().take(25).map(|t| t.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" / "))),
         many => Err(format!("several tabs fit \"{words}\": {}", many.iter().take(8).map(|(_, t)| t.name.as_str()).collect::<Vec<_>>().join(" / "))),
+    }
+}
+
+/// The tabs of every browser that's open, asked of them directly: a few hundredths of a
+/// second, where it takes agent-desktop most of one.
+#[cfg(target_os = "macos")]
+fn all_tabs() -> Vec<(&'static str, local::Tab)> {
+    BROWSERS.iter().flat_map(|b| local::tabs_of(b).into_iter().map(move |t| (*b, t))).collect()
+}
+
+/// The tab the user is at: the open one of the browser in front.
+#[cfg(target_os = "macos")]
+fn tab_here(tabs: &[(&'static str, local::Tab)]) -> Option<usize> {
+    let front = local::front_app();
+    tabs.iter().position(|(browser, tab)| *browser == front && tab.is_open())
+}
+
+/// The one tab whose title fits what was said, as things on the screen are told apart.
+#[cfg(target_os = "macos")]
+fn tab_meant(tabs: &[(&'static str, local::Tab)], words: &str) -> Option<usize> {
+    // Browsers' windows lie over each other, and two tabs in one place aren't one tab.
+    let spots: Vec<crate::names::Spot> = tabs.iter().enumerate().map(|(i, (_, t))| crate::names::Spot { x: i as f64 * 1e4, ..t.spot.clone() }).collect();
+    let here: Vec<usize> = tab_here(tabs).into_iter().collect();
+    let one = crate::names::meant_from(&spots, &here, words, Default::default(), (0.0, 0.0, 1e9, 1e9))?;
+    spots.iter().position(|s| s == one)
+}
+
+#[cfg(target_os = "macos")]
+fn go_to(tab: &(&'static str, local::Tab)) -> Result<String, String> {
+    if !tab.1.go() {
+        return Err("the browser didn't take the press".into());
+    }
+    bring_up(tab.0).map(|()| clean(&tab.1.spot.name))
+}
+
+#[cfg(target_os = "macos")]
+pub fn tab_there(words: &str) -> bool {
+    tab_meant(&all_tabs(), words).is_some()
+}
+
+#[cfg(target_os = "macos")]
+pub fn go_to_tab(words: &str) -> Result<String, String> {
+    let tabs = all_tabs();
+    go_to(&tabs[tab_meant(&tabs, words).ok_or("no tab that's clearly the one")?])
+}
+
+/// One tab to the left of the open one, or to the right, as they lie on the screen: in a
+/// browser that's in Hebrew the next one is at the left.
+#[cfg(target_os = "macos")]
+pub fn step_tab(left: bool) -> Result<String, String> {
+    let tabs = local::tabs_of(&local::front_app());
+    let places: Vec<(f64, f64)> = tabs.iter().map(|t| (t.spot.x, t.spot.y)).collect();
+    let here = tabs.iter().position(local::Tab::is_open).ok_or("no tabs here")?;
+    let next = &tabs[beside(&places, here, left).ok_or("no tab on that side")?];
+    if next.go() { Ok(clean(crate::names::title(&next.spot.name))) } else { Err("the browser didn't take the press".into()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn step_tab(_left: bool) -> Result<String, String> {
+    Err("not here".into())
+}
+
+/// The nearest of these places to one side of one of them, in the same row.
+#[cfg(any(target_os = "macos", test))]
+fn beside(places: &[(f64, f64)], here: usize, left: bool) -> Option<usize> {
+    let (x, y) = places[here];
+    let away = |i: &usize| if left { x - places[*i].0 } else { places[*i].0 - x };
+    (0..places.len()).filter(|i| (places[*i].1 - y).abs() < 8.0 && away(i) > 0.0).min_by(|a, b| away(a).total_cmp(&away(b)))
+}
+
+/// What's added to a tab's title when the user was at it before it was asked for.
+pub const ALREADY: &str = " (it was open already)";
+
+/// By words in its title, as the model asks for one. None if the browsers say nothing, or
+/// don't take the press.
+#[cfg(target_os = "macos")]
+fn switch_tab_here(words: &str) -> Option<Result<String, String>> {
+    let tabs = all_tabs();
+    if tabs.is_empty() {
+        return None;
+    }
+    let wanted: Vec<String> = clean(words).to_lowercase().split_whitespace().map(str::to_string).collect();
+    let name = |i: usize| clean(&tabs[i].1.spot.name);
+    let mut fits: Vec<usize> = (0..tabs.len()).filter(|i| wanted.iter().all(|w| name(*i).to_lowercase().contains(w.as_str()))).collect();
+    let exact: Vec<usize> = fits.iter().copied().filter(|i| name(*i).to_lowercase() == wanted.join(" ")).collect();
+    if exact.len() == 1 {
+        fits = exact;
+    }
+    if fits.is_empty() {
+        fits.extend(tab_meant(&tabs, words));
+    }
+    // Of two by one name, the user is at one and means the other.
+    let here = tab_here(&tabs);
+    if let ([a, b], Some(at)) = (fits.as_slice(), here) {
+        if (at == *a || at == *b) && crate::names::title(&tabs[*a].1.spot.name) == crate::names::title(&tabs[*b].1.spot.name) {
+            fits = vec![if at == *a { *b } else { *a }];
+        }
+    }
+    let some = |all: &mut dyn Iterator<Item = usize>, most: usize| all.take(most).map(|i| name(i).chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" / ");
+    match fits.as_slice() {
+        [i] => go_to(&tabs[*i]).map(|title| Ok(if here == Some(*i) { title + ALREADY } else { title })).ok(),
+        [] => Some(Err(format!("no open tab has \"{words}\" in its title. Open tabs: {}", some(&mut (0..tabs.len()), 25)))),
+        many => Some(Err(format!("several tabs fit \"{words}\": {}", some(&mut many.iter().copied(), 8)))),
     }
 }
 
@@ -378,6 +493,7 @@ pub fn key_is_final(app: &str, focus: &local::Focus, combo: &str) -> Option<Stri
 fn agreed(what: &str) -> Result<(), String> {
     match confirm::put(&json!({ "confirm": what, "strict": !is_just_a_message(what) })) {
         Some(answer) if answer["yes"].as_bool().unwrap_or(false) => Ok(()),
+        Some(answer) if answer["more"].as_bool().unwrap_or(false) => Err(format!("the user hasn't agreed to \"{what}\" yet: they said what to change or add first, and it reaches you as their next message. Do that, then do this step again and they'll be asked again.")),
         Some(_) => Err(format!("the user said no to \"{what}\". Don't try it another way.")),
         None => Err(format!("\"{what}\" can't be taken back, and George couldn't ask the user. Leave it to them.")),
     }
@@ -395,6 +511,7 @@ pub fn page_question(host: &str, hebrew: bool) -> String {
 fn agreed_to_page(host: &str) -> Result<(), String> {
     match confirm::put(&json!({ "confirm": page_question(host, crate::detect::system_language() == "he"), "strict": true })) {
         Some(answer) if answer["yes"].as_bool().unwrap_or(false) => Ok(()),
+        Some(answer) if answer["more"].as_bool().unwrap_or(false) => Err("the user said something else first: it reaches you as their next message. Do that.".into()),
         _ => Err("the user didn't agree to go on there. Stop and tell them.".into()),
     }
 }
@@ -685,6 +802,22 @@ mod tests {
         }
         assert!(is_strict("Pay now") && is_strict("מחק לצמיתות") && is_strict("Transfer $5"));
         assert!(!is_strict("Send") && !is_strict("שלח הודעה"));
+    }
+
+    #[test]
+    fn the_tab_beside_is_the_nearest_on_that_side() {
+        let row = [(100.0, 10.0), (300.0, 10.0), (500.0, 12.0), (320.0, 90.0)];
+        assert_eq!((beside(&row, 1, true), beside(&row, 1, false)), (Some(0), Some(2)));
+        assert_eq!((beside(&row, 0, true), beside(&row, 2, false)), (None, None));
+        // In a browser that's in Hebrew the first tab is at the right.
+        let hebrew = [(500.0, 10.0), (300.0, 10.0), (100.0, 10.0)];
+        assert_eq!((beside(&hebrew, 0, true), beside(&hebrew, 0, false)), (Some(1), None));
+    }
+
+    #[test]
+    fn a_chat_opens_at_its_end_and_a_page_at_its_top() {
+        assert!(opens_at_its_end("net.whatsapp.whatsapp") && opens_at_its_end("com.anthropic.claudefordesktop"));
+        assert!(!opens_at_its_end("com.google.chrome") && !opens_at_its_end("com.apple.mail"));
     }
 
     #[test]

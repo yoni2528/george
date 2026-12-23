@@ -632,7 +632,7 @@ fn listen(app: &AppHandle, link: &Arc<Link>, message: Value) {
             if let Some(ours) = id.strip_prefix('m').and_then(|n| n.parse().ok()) {
                 // A question from the Mac's own bar, and only if this phone was asked it.
                 if ASKING_FOR.lock().is_ok_and(|d| d.as_deref() == Some(link.device.as_str())) {
-                    confirm::confirm_answer(ours, yes);
+                    confirm::confirm_answer(ours, yes, None);
                 }
             } else if let Some(waiting) = link.answers.lock().ok().and_then(|mut a| a.remove(id)) {
                 let _ = waiting.send(yes);

@@ -55,11 +55,11 @@ export function Bar() {
   }, [done, busy, stamp]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const news = !!state && state.phase !== "idle" && (busy || state.phase !== "answer" || (lingering && !!state.text));
-  // Nothing to tell, but he's listening: that's always shown.
-  const waiting = !news && !!state?.awake;
-  const active = news || waiting;
   // A recording is stopped from here, so it stays up even over George itself.
-  const shown = active && (!state.watched || state.phase === "recording" || state.phase === "confirm");
+  const told = news && (!state.watched || state.phase === "recording" || state.phase === "confirm");
+  // Nothing to tell, or it's told in his own window, but he's listening: that's always shown.
+  const waiting = !told && !!state?.awake;
+  const shown = told || waiting;
 
   // Told once it can be seen: a question nobody sees isn't answered by waiting.
   const asking = shown ? state?.confirm?.id : undefined;
@@ -96,9 +96,17 @@ export function Bar() {
   const words = text.split(/(\s+)/);
   // Himself rather than the word for it, while he hears and then writes down.
   const ears = waiting || phase === "listening" || phase === "transcribing";
+  // And beside whatever he's saying, doing or asking, for as long as he's listening.
+  const hears = !ears && !!state?.awake;
   return (
-    <div className={"bar" + (waiting ? " listening" : state ? ` ${state.phase}` : "") + (busy ? " busy" : "") + (ears ? " ears" : "")} ref={box} data-tauri-drag-region>
-      {!ears && <span className="bar-dot" data-tauri-drag-region />}
+    <div className={"bar" + (waiting ? " listening" : state ? ` ${state.phase}` : "") + (busy ? " busy" : "") + (ears ? " ears" : "") + (hears ? " hears" : "")} ref={box} data-tauri-drag-region>
+      {hears ? (
+        <span className="bar-george" data-tauri-drag-region>
+          <Listening size={30} />
+        </span>
+      ) : (
+        !ears && <span className="bar-dot" data-tauri-drag-region />
+      )}
       <button className="bar-text" dir="auto" title={t("Open George")} onClick={() => void emit("bar:action", "open")}>
         {/* Keyed by the answer, so new words fade in and the ones already there stay put. */}
         {ears ? (
@@ -118,7 +126,7 @@ export function Bar() {
           <button className="bar-no" title={t("Don't do it")} onClick={() => void emit("bar:action", `confirm-no:${state.confirm!.id}`)}>
             {state.confirm.strict ? (
               <>
-                {hebrew ? "לא" : t("No")} <Countdown until={state.confirm.until} />
+                {hebrew ? "לא" : t("No")} {!state.confirm.held && <Countdown until={state.confirm.until} />}
               </>
             ) : (
               hebrew ? "ביטול" : t("Cancel")
@@ -133,7 +141,7 @@ export function Bar() {
               hebrew ? "כן, תמשיך" : t("Yes, go on")
             ) : (
               <>
-                {hebrew ? "שליחה" : t("Send")} <Countdown until={state.confirm.until} />
+                {hebrew ? "שליחה" : t("Send")} {!state.confirm.held && <Countdown until={state.confirm.until} />}
               </>
             )}
             {state.confirm.enter && <kbd className="bar-key" aria-label="Return">⏎</kbd>}

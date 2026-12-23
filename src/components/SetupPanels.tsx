@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { COMPUTER, TERMINAL, WINDOWS } from "../lib/system";
-import { cannotListen, useEar } from "../lib/hands";
+import { cannotListen, REPLY_WAITS, replyWait, useEar, waitInWords } from "../lib/hands";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { companyOf, HARNESS_NAMES, modelReady, signedOut, useStore } from "../store";
 import type { HarnessId, Machine, Offer } from "../types";
@@ -469,6 +469,7 @@ function ModelRow({ id, recommended = false }: { id: string; recommended?: boole
 /** With a key held, or just by talking. */
 function HowToTalk() {
   const handsFree = useStore((s) => s.settings.handsFree);
+  const wait = useStore((s) => replyWait(s.settings.replyWait));
   const setSetting = useStore((s) => s.setSetting);
   // Read again whenever anything it depends on changes.
   const why = useStore(() => cannotListen());
@@ -481,8 +482,20 @@ function HowToTalk() {
         disabled={!!why && !handsFree}
         onPick={() => setSetting("handsFree", true)}
         title={t("Say “Hey George”")}
-        note={why ? t(why) : t("Then just talk, also while he works or answers. After twenty quiet seconds, or “thanks, that's all”, he waits for his name again.")}
+        note={why ? t(why) : t("Then just talk, also while he works or answers. After {time} of quiet, or “thanks, that's all”, he waits for his name again.", { time: waitInWords(wait) })}
       >
+        {handsFree && (
+          <label className="select-row">
+            <span>{t("How long he waits for your reply")}</span>
+            <select value={wait} onChange={(e) => setSetting("replyWait", Number(e.target.value))}>
+              {REPLY_WAITS.map((seconds) => (
+                <option key={seconds} value={seconds}>
+                  {waitInWords(seconds)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {handsFree && (
           <div className="hint">
             {t(
@@ -798,6 +811,17 @@ export function DesktopPanel() {
           { company, agent: HARNESS_NAMES[settings.harness] },
         )}
       />
+      {settings.desktop && !WINDOWS && (
+        <Toggle
+          on={settings.earlyLook}
+          onChange={(on) => setSetting("earlyLook", on)}
+          label={t("Look at the screen as soon as I start talking")}
+          note={t(
+            "George starts sooner this way. A picture of the screen goes to {company} when someone begins to speak while he's listening, before it's known what they'll ask. Off, the first picture is taken only once you've asked for something.",
+            { company },
+          )}
+        />
+      )}
       <PermissionList of={settings.desktop && !WINDOWS ? ["microphone", "accessibility", "screen"] : ["microphone"]} />
       {settings.desktop && (
         <>

@@ -128,6 +128,9 @@ export interface Settings {
   sttModel: string;
   /** Listening all the time, for "Hey George", rather than while a key is held. */
   handsFree: boolean;
+  /** Seconds of quiet he goes on waiting for a reply in a conversation, before he waits for
+   *  his name again. One of `REPLY_WAITS`. */
+  replyWait: number;
   /** Looking for newer versions on GitHub. */
   updates: boolean;
   /** A language code like "he", or "auto". */
@@ -143,6 +146,9 @@ export interface Settings {
   muted: boolean;
   /** Let George work on the screen. Pictures of it go to the model's company then. */
   desktop: boolean;
+  /** On a Mac, the first picture goes as soon as the user begins to speak to George, before
+   *  it's known what they'll ask. Off, none is taken until they've asked. */
+  earlyLook: boolean;
   /** Codex was moved to GPT-6.1 Terra, the fast one at screen work. Once: what the user picks after stays. */
   movedToTerra?: boolean;
   /** Global hold-to-talk shortcut; empty for none. */

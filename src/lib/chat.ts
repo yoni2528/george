@@ -6,6 +6,7 @@ import { HARNESS_NAMES, makeId, pickedModel, usesLive, useStore } from "../store
 import type { Conversation, HarnessId, Message, Part, Routine, Settings } from "../types";
 import { addUse, NO_TOKENS } from "./tokens";
 import { refreshRoutines } from "./recording";
+import { putOff, useConfirm } from "./confirm";
 import { beginRequest, endRequest, noteEvent, type Request } from "./timing";
 import { currentSpeech, isBeingSaid, sayMore, useVoice, type FrontContext } from "./voice";
 
@@ -583,6 +584,13 @@ function waitFor(conversationId: string, message: Waiting): void {
   useStore.setState((s) => ({ waiting: { ...s.waiting, [conversationId]: [...(s.waiting[conversationId] ?? []), message.text] } }));
 }
 
+/** A question that's up was about how things stood before this was said or written: the
+ *  agent has the words by now, does as they say, and asks again. */
+function putOffForThis(): void {
+  const { asking } = useConfirm.getState();
+  if (asking) putOff(asking.id);
+}
+
 /** A message sent while the agent is working: it's handed over mid-turn, so the
  *  agent sees it and folds it into what it's doing, without starting over. */
 async function addToTurn(conversation: Conversation, body: string, spoken: boolean, note = "", joins = false, recording?: string, phone?: string): Promise<void> {
@@ -599,8 +607,9 @@ async function addToTurn(conversation: Conversation, body: string, spoken: boole
   } catch {
     // Too early in the turn, or another agent is answering: it waits its turn instead.
     waitFor(conversation.id, { text: body, spoken, note, recording, phone });
-    return;
+    return putOffForThis();
   }
+  putOffForThis();
   const timing = timed.get(conversation.id);
   timing?.added.push(Date.now());
   if (spoken) spokenTurns.add(conversation.id);

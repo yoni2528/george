@@ -94,8 +94,8 @@ export const ONBOARDING: Record<string, string> = {
   "Or no key at all: “Hey George”": "או בלי מקש בכלל: “Hey George”",
   "Say his name and then your request, hands free. It needs listening on this computer: click here to set it up in Settings.":
     "אומרים את השם שלו ואחריו את הבקשה, בלי ידיים. צריך בשביל זה האזנה במחשב הזה: לחיצה כאן תפתח את ההגדרה בהגדרות.",
-  "Say “Hey George” and then your request, from across the room, while you work. After that just keep talking; he stops listening after twenty quiet seconds, or when you say “thanks, that's all”. What's heard is written down on this computer, and anything not for him is forgotten at once.":
-    "אומרים “Hey George” ואחריו את הבקשה, גם מהצד השני של החדר, תוך כדי עבודה. אחר כך פשוט ממשיכים לדבר; הוא מפסיק להקשיב אחרי עשרים שניות של שקט, או כשאומרים “תודה, זה הכל”. מה שנשמע נכתב כאן במחשב, וכל מה שלא מיועד לו נשכח מיד.",
+  "Say “Hey George” and then your request, from across the room, while you work. After that just keep talking; he stops listening after {time} of quiet, or when you say “thanks, that's all”. What's heard is written down on this computer, and anything not for him is forgotten at once.":
+    "אומרים “Hey George” ואחריו את הבקשה, גם מהצד השני של החדר, תוך כדי עבודה. אחר כך פשוט ממשיכים לדבר; הוא מפסיק להקשיב אחרי {time} של שקט, או כשאומרים “תודה, זה הכל”. מה שנשמע נכתב כאן במחשב, וכל מה שלא מיועד לו נשכח מיד.",
   "It's on: click to go back to holding a key.": "זה פועל: לחיצה תחזיר להחזקת מקש.",
   "Click to turn it on.": "לחיצה תפעיל את זה.",
   "Talking with him": "לדבר איתו",

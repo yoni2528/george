@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import { useStore } from "../store";
 import { keysOf } from "../lib/keys";
-import { cannotListen } from "../lib/hands";
+import { cannotListen, replyWait, waitInWords } from "../lib/hands";
 import { isRtl, t, useLanguage } from "../i18n";
 
 /** What a stop may say, from how George is set up now. */
@@ -38,7 +38,7 @@ const STOPS: Stop[] = [
     text: ({ hey }) =>
       hey === "unset"
         ? t("Say his name and then your request, hands free. It needs listening on this computer: click here to set it up in Settings.")
-        : t("Say “Hey George” and then your request, from across the room, while you work. After that just keep talking; he stops listening after twenty quiet seconds, or when you say “thanks, that's all”. What's heard is written down on this computer, and anything not for him is forgotten at once.") +
+        : t("Say “Hey George” and then your request, from across the room, while you work. After that just keep talking; he stops listening after {time} of quiet, or when you say “thanks, that's all”. What's heard is written down on this computer, and anything not for him is forgotten at once.", { time: waitInWords(replyWait()) }) +
           " " +
           (hey === "on" ? t("It's on: click to go back to holding a key.") : t("Click to turn it on.")),
   },

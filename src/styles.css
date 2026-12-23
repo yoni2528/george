@@ -1141,6 +1141,11 @@ html[dir="rtl"]:not(.windows) .chat-head.bare {
   border: 1px solid var(--line);
   background: var(--bg);
 }
+/* Inside a choice there's only a column to share: what's chosen goes under its name. */
+.choice-body .select-row {
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
 .toggle-text {
   min-width: 0;
 }
@@ -2168,6 +2173,16 @@ html.windows .bar {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+/* George beside what he's saying or doing, while he listens. Always on the left, in either
+   direction of writing, so that he's found without looking for him. */
+.bar-george {
+  flex: none;
+  margin-block: -5px;
+  margin-inline: -2px 1px;
+}
+html[dir="rtl"] .bar-george {
+  order: 1;
 }
 .bar-dot {
   width: 9px;

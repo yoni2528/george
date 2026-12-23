@@ -26,6 +26,7 @@ use crate::navigation;
 use crate::speed::{self, Measures};
 use crate::page;
 use crate::{act, chat, confirm, guard, ink, local, now_ms, phone, pointer, recorder};
+use crate::confirm::Answer;
 
 /// Pictures are this wide at most. On a Retina Mac that's one pixel to the point.
 const WIDTH: f64 = 1512.0;
@@ -1234,6 +1235,14 @@ fn step_name(line: &Line) -> &'static str {
 }
 
 const NO: &str = "the user said no. Don't try it again; write done";
+/// Put off, not refused. What they said is in the same message, as a line of theirs.
+const MORE: &str = "not done yet, because the user said something first: it's their last User: line here. If it changes or adds to what you're about to do, do that now: what you typed is still where you typed it, so go to its end to add to it, or select it and type it again. Then write the same confirm again, in the same reply if you can. If that line only agrees, or has nothing to do with this, just write the confirm again";
+
+/// Whether the user has said something this run hasn't been told of yet. Nothing that can't
+/// be taken back is asked about before it has.
+fn said_more(desk: &Desk) -> bool {
+    desk.added.lock().is_ok_and(|a| !a.is_empty())
+}
 
 /// Ask before a click or Return that can't be taken back, in the bar. `what` is what
 /// the user reads; `label` is what the thing itself is called.
@@ -1241,10 +1250,13 @@ fn agreed(app: &AppHandle, what: &str, label: &str) -> Result<(), String> {
     // By itself only if it is a message by every account: what the model says it is, and
     // what the button says.
     let message = act::is_just_a_message(what) && !act::is_strict(label);
-    if confirm::ask(app, what, !message) {
-        Ok(())
-    } else {
-        Err(NO.into())
+    if said_more(&MAC) {
+        return Err(MORE.into());
+    }
+    match confirm::ask(app, what, !message) {
+        Answer::Yes => Ok(()),
+        Answer::No => Err(NO.into()),
+        Answer::More => Err(MORE.into()),
     }
 }
 
@@ -1267,6 +1279,9 @@ fn terminal_text(_: &str, _: &str) -> Result<String, String> {
     Err(TERMINAL.into())
 }
 
+#[cfg(target_os = "macos")]
+const TERMINAL_MORE: &str = "not run, and taken off the prompt, because the user said something first: it's their last User: line here. Type the command again with text, changed as they ask, then confirm key return. If that line only agrees, or has nothing to do with this, type it again as it was and confirm";
+
 /// Return in a terminal runs the command George typed there and nothing else, and only
 /// once the user has been shown those very words and said yes. Never on a clock: a
 /// command can do anything a payment or a deletion can. `what` is the model's line on it.
@@ -1277,10 +1292,11 @@ fn terminal_return(app: &AppHandle, what: &str) -> Result<String, String> {
     };
     let said: String = what.chars().take(70).collect();
     let shown = if said.trim().is_empty() { format!("Run “{command}” ({})", local::front_app()) } else { format!("{} (“{command}”, {})", said.trim(), local::front_app()) };
-    if !confirm::ask(app, &shown, true) {
+    let answer = if said_more(&MAC) { Answer::More } else { confirm::ask(app, &shown, true) };
+    if answer != Answer::Yes {
         // Not left at the prompt, where the user's next Return would run it.
         let _ = local::terminal_settle(false);
-        return Err(NO.into());
+        return Err(if answer == Answer::More { TERMINAL_MORE } else { NO }.into());
     }
     local::terminal_settle(true).map(|()| command).map_err(|_| CHANGED.to_string())
 }
@@ -1452,6 +1468,9 @@ fn carry_out_on_phone(link: &phone::Link, line: &Line, picture: &Picture) -> Res
     // Do it; if the phone wants a yes from the user first, get one and do it again.
     let press = |cmd: &str, mut fields: Value, what: &str| -> Result<Value, String> {
         if !what.is_empty() {
+            if said_more(&PHONE) {
+                return Err(MORE.into());
+            }
             if !link.confirm(what, !act::is_just_a_message(what)) {
                 return Err(NO.into());
             }
@@ -1524,6 +1543,38 @@ fn asks_to_wait(text: &str) -> bool {
         .iter().any(|word| lower.contains(word))
 }
 
+/// How many words of a reply it takes to tell whether it says something was done.
+const CLAIM_WORDS: usize = 4;
+
+/// Whether a reply says something was done: "עברתי ללשונית", "Opened Settings". Told by how
+/// it begins. One that says it wasn't, or that it was so already, doesn't.
+fn claims_work(reply: &str) -> bool {
+    const DID: &[&str] = &[
+        "עברתי", "העברתי", "פתחתי", "חזרתי", "החזרתי", "לחצתי", "גללתי", "שלחתי", "סגרתי", "כתבתי", "הוספתי", "סימנתי", "בחרתי", "מחקתי", "הקלדתי", "נכנסתי", "הורדתי", "העליתי", "העתקתי", "הדבקתי",
+        "חיפשתי", "שמרתי", "הפעלתי", "רעננתי", "צירפתי", "שיניתי", "עדכנתי", "ביטלתי", "יצרתי", "הזזתי", "ציירתי", "בוצע",
+        "opened", "switched", "clicked", "went", "closed", "sent", "typed", "scrolled", "moved", "pressed", "selected", "returned", "copied", "pasted", "wrote", "added", "deleted", "saved", "started", "played", "searched", "marked", "drew",
+    ];
+    const DIDNT: &[&str] = &["לא", "כבר", "אין", "כן", "not", "already", "couldnt", "cant", "didnt", "no", "yes"];
+    for word in reply.split_whitespace().take(CLAIM_WORDS) {
+        let word: String = word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        if DIDNT.contains(&word.as_str()) {
+            return false;
+        }
+        if DID.contains(&word.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether something is asked to be done, and not only told: what was done before may be
+/// just what a question is about.
+fn asks_for_work(text: &str) -> bool {
+    const ASKING: &[&str] = &["מה", "מי", "איפה", "איך", "למה", "מתי", "כמה", "האם", "איזה", "איזו", "what", "who", "where", "how", "why", "when", "which", "did", "have", "is", "are", "do", "does", "was", "were"];
+    let first: String = text.split_whitespace().next().unwrap_or_default().chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    !ASKING.contains(&first.as_str())
+}
+
 /// How a reply to one picture ended.
 enum Reply {
     /// Everything in it was carried out (or not): look again.
@@ -1548,6 +1599,12 @@ struct Run<'a> {
     unsettled: bool,
     metrics: &'a mut Measures,
     trail: navigation::Trail,
+    /// It may yet say it did what it didn't. Looked into once in a request.
+    doubt: bool,
+    /// The tab it went to was the one the user was at.
+    stayed: bool,
+    /// The last step was put off for something the user said first.
+    put_off: bool,
 }
 
 struct Observer<'a> {
@@ -1635,6 +1692,17 @@ impl Run<'_> {
         self.screen.desk().stop.load(SeqCst) || self.screen.stopped_since(self.started)
     }
 
+    /// It says it did what was asked, and hasn't done a thing. The user would be told so.
+    fn unfounded(&mut self, reply: &str) -> bool {
+        if !self.doubt || self.steps > 0 || !claims_work(reply) {
+            return false;
+        }
+        self.doubt = false;
+        crate::note("live: done held back, nothing was done");
+        self.news.push("You wrote that it's done, but wrote no command for this request, so nothing happened and the user was told nothing. Do it now, then done. Only if the picture shows it was already so, write done and say that it was already so".into());
+        true
+    }
+
     /// Carry out what comes back for what was shown, line by line as it's written.
     fn listen(&mut self, session: &mut Session, picture: &Picture, keep_waits: bool, shown: Shown) -> Result<Reply, String> {
         let Shown { asked, began, page, id } = shown;
@@ -1716,7 +1784,9 @@ impl Run<'_> {
             }
             // "done" needn't wait for its line to end: the reply is shown as it comes.
             if !replying && !skipping && commands == 0 && !reader.waiting() {
-                if let Some(reply) = done_with(&written).filter(|_| written.trim_start().chars().nth(4).is_some()) {
+                // With nothing done yet, only once it's clear it doesn't say otherwise.
+                let founded = |reply: &str| !self.doubt || self.steps > 0 || reply.split_whitespace().count() > CLAIM_WORDS && !claims_work(reply);
+                if let Some(reply) = done_with(&written).filter(|r| written.trim_start().chars().nth(4).is_some() && founded(r)) {
                     if !written.contains('\n') {
                         self.send(json!({ "type": "delta", "text": reply }));
                         written.clear();
@@ -1773,7 +1843,15 @@ impl Run<'_> {
                         Heard::Do(Line::Done(reply)) if commands > 0 && fast_mac && !self.stopped() => {
                             waits.take();
                             let came = self.metrics.open_timeout == timeouts;
-                            if came {
+                            // Gone to a tab, and it was the one the user was at: they may
+                            // well have meant another.
+                            let stayed = commands == 1 && self.stayed && self.doubt;
+                            if stayed {
+                                self.doubt = false;
+                                crate::note("live: done held back, that tab was open already");
+                                self.news.push("The user was at that tab already, so nothing changed and they were told nothing. If they meant another, go to it. If not, write done and say it was already open".into());
+                                skipping = true;
+                            } else if came {
                                 self.metrics.early_done += 1;
                                 let more = if written.is_empty() || tagged { String::new() } else { format!("\n{written}") };
                                 self.send(json!({ "type": "delta", "text": format!("{reply}{more}") }));
@@ -1791,6 +1869,10 @@ impl Run<'_> {
                         // Said before seeing what those commands did: it has to look first.
                         Heard::Do(Line::Done(_)) if commands > 0 => {
                             self.news.push("You wrote done before seeing the result, so it wasn't said. If this picture shows it finished, write done; if not, put it right".into());
+                            skipping = true;
+                            continue;
+                        }
+                        Heard::Do(Line::Done(reply)) if self.unfounded(&reply) => {
                             skipping = true;
                             continue;
                         }
@@ -1851,7 +1933,7 @@ impl Run<'_> {
             // yet: those words are the answer. In the middle of work they're only a remark.
             // Except "wait" by itself, which is what it writes when shown the screen ahead of a request.
             let only_waits = prose.iter().all(|p| p.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("wait"));
-            if over && outcome.is_none() && commands == 0 && self.steps == 0 && !skipping && !prose.is_empty() && !only_waits {
+            if over && outcome.is_none() && commands == 0 && self.steps == 0 && !skipping && !prose.is_empty() && !only_waits && !self.unfounded(&prose.join("\n")) {
                 self.send(json!({ "type": "delta", "text": prose.join("\n") }));
                 outcome = Some(Reply::Done);
             }
@@ -1933,8 +2015,12 @@ impl Run<'_> {
             }
             self.metrics.open_ms += since.elapsed().as_millis() as u64;
         }
+        self.put_off = outcome.as_ref().is_err_and(|e| e == MORE);
+        self.stayed = matches!((line, &outcome), (Line::Tab(_), Ok(title)) if title.ends_with(act::ALREADY));
         let (status, detail) = match &outcome {
-            Ok(done) => ("done", done.clone()),
+            Ok(done) => ("done", done.trim_end_matches(act::ALREADY).to_string()),
+            // For the model only. The user knows what they said.
+            Err(e) if e == MORE => ("error", plan),
             Err(e) => ("error", e.clone()),
         };
         if let Ok(done) = &outcome {
@@ -2061,7 +2147,7 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
     if ahead.is_none() && session.engine != Engine::Claude && session.tokens > MOST_TOKENS {
         session.fresh_thread()?;
     }
-    let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false, metrics, trail: navigation::Trail::default() };
+    let mut run = Run { app, screen, events, started: now_ms(), steps: 0, news: Vec::new(), did: Vec::new(), unsettled: false, metrics, trail: navigation::Trail::default(), doubt: asks_for_work(text), stayed: false, put_off: false };
     let boot = opened.elapsed().as_millis() as u64;
     let _ = events.send(json!({ "type": "sent", "at": now_ms(), "bootMs": if boot > 50 { Some(boot) } else { None } }));
     let prompt = |fresh: bool| opening_words(fresh, before, missed, memory, text, screen);
@@ -2107,8 +2193,14 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
             run.send(json!({ "type": "delta", "text": in_their_words("עצרתי, כי יש מישהו ליד המסך. תגיד לי כשאפשר להמשיך.", "I stopped, since someone is using the screen. Ask again when you want me to go on.") }));
             return Ok(Ended::now());
         }
-        let navigation = std::mem::take(&mut run.unsettled);
-        let reference = last.as_ref().filter(|_| !run.news.is_empty());
+        let mut navigation = std::mem::take(&mut run.unsettled);
+        let mut reference = last.as_ref().filter(|_| !run.news.is_empty());
+        // Nothing is on its way to the screen: the step wasn't taken, and the user is waiting
+        // to see what they said done. Only what was typed right before may still be drawn.
+        if std::mem::take(&mut run.put_off) {
+            (navigation, reference) = (false, None);
+            run.observer().pause(60);
+        }
         let (mut picture, mut sample) = run.observer().settled(reference, navigation)?;
         if run.stopped() { return Ok(Ended::now()); }
         // Before the picture goes anywhere: a page about access or money is shown to the
@@ -2117,7 +2209,14 @@ fn run(app: &AppHandle, screen: &Screen, engine: Engine, model: &str, effort: &s
         let host = page.split('/').nth(2).unwrap_or_default().to_string();
         if act::is_guarded(&page) && !allowed.contains(&host) {
             crate::note("live: at a guarded page, asking");
-            if !confirm::ask(app, &act::page_question(&host, hebrew), true) {
+            // Something else said first waits for the answer: it can't be done here without one.
+            let answer = loop {
+                match confirm::ask(app, &act::page_question(&host, hebrew), true) {
+                    Answer::More => {}
+                    answer => break answer,
+                }
+            };
+            if answer != Answer::Yes {
                 run.send(json!({ "type": "delta", "text": in_their_words(
                     &format!("עצרתי. הגעתי לדף אבטחה או חיוב ({host}), ולא המשכתי בו."),
                     &format!("I stopped. This is a security or billing page ({host}), and I didn't go on in it.")) }));
@@ -2641,6 +2740,17 @@ fn rest(desk: &Desk) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saying_it_was_done_is_told_from_an_answer() {
+        for reply in ["עברתי ללשונית ring.ai.", "פתחתי את התוצאה הראשונה, example.com.", "Opened Settings", "אוקיי, חזרתי ל-Claude", "I've switched to the tab"] {
+            assert!(claims_work(reply), "{reply}");
+        }
+        for reply in ["לא מצאתי לשונית כזאת", "הלשונית כבר פתוחה", "כבר פתחתי אותה קודם", "כן, שלחתי", "הסכום הוא 500 שקל", "It's already open", "Not sent yet", "איזו לשונית?", ""] {
+            assert!(!claims_work(reply), "{reply}");
+        }
+        assert!(asks_for_work("לך לרינגי.") && asks_for_work("נפתח את הראשון?") && !asks_for_work("מה עשית עכשיו?") && !asks_for_work("Did you send it?"));
+    }
 
     #[test]
     fn lines_become_commands() {

@@ -10,6 +10,7 @@ import { companyOf, HARNESSES, HARNESS_NAMES, installedHarnesses, modelsOf, pick
 import { addUse, chatUse, NO_TOKENS, short, totalOf } from "../lib/tokens";
 import type { HarnessId, Message, Part, ToolPart } from "../types";
 import { harnessLabel, messageText, sendMessage, stopTurn, warmUp } from "../lib/chat";
+import { answersInWriting, writing } from "../lib/confirm";
 import { savedRoute, shortcutName } from "../lib/navigation";
 import { tryLocal } from "../lib/local";
 import { discardRecording, elapsed, startRecording, stopRecording, tryRecording, useRecording } from "../lib/recording";
@@ -701,6 +702,14 @@ function Composer({ conversationId, hero }: { conversationId: string | null; her
     // Have its agent running by the time something is sent.
     warmUp(conversationId);
   }, [conversationId, harness]);
+  const [here, setHere] = useState(false);
+  const was = useRef(text);
+  useEffect(() => {
+    const changed = text === was.current ? undefined : !!text.trim();
+    was.current = text;
+    writing(here && mic === "idle" && !!text.trim(), changed);
+  }, [text, here, mic]);
+  useEffect(() => () => writing(false, false), []);
   // The controller's ✕ sends what's written, like Return.
   const sendRef = useRef(() => {});
   useEffect(() => {
@@ -714,7 +723,7 @@ function Composer({ conversationId, hero }: { conversationId: string | null; her
     if (!text.trim()) return;
     const said = text;
     setText("");
-    if (tryRecording(said, false)) return;
+    if (answersInWriting(said) || tryRecording(said, false)) return;
     // "open Safari" needs no agent. Anything that would act on the app in front
     // isn't tried from here, where the app in front is George.
     const phone = phoneTarget();
@@ -748,6 +757,8 @@ function Composer({ conversationId, hero }: { conversationId: string | null; her
             placeholder={onPhone ? t("Ask for something on {phone}", { phone: onPhone.name }) : t("Ask anything")}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onFocus={() => setHere(true)}
+            onBlur={() => setHere(false)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();

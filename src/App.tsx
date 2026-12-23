@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { modelReady, usesLive, useStore } from "./store";
-import { answerAloud, answerConfirm, beginAnswer, followConfirm } from "./lib/confirm";
+import { answerConfirm, beginAnswer, followConfirm, replyTo, useConfirm } from "./lib/confirm";
 import { Onboarding } from "./components/Onboarding";
 import { Sidebar } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
@@ -13,11 +13,11 @@ import { liveArgs, liveSession, sendMessage } from "./lib/chat";
 import { WINDOWS } from "./lib/system";
 import { canListen, cancelListening, finishListening, startListening, stopSpeaking, useVoice, warmUpWhisper, whyNotListening } from "./lib/voice";
 import { stopTurn } from "./lib/chat";
-import { closeBar, barConversation, startBar } from "./lib/bar";
+import { busyConversation, closeBar, barConversation, startBar } from "./lib/bar";
 import { followPhones, phoneTarget } from "./lib/phone";
 import { explicitFact, memoryCommand } from "./lib/memory";
 import { shortcutRequest } from "./lib/navigation";
-import { flash, matchLocal, tryLocal } from "./lib/local";
+import { flash, goesOn, matchLocal, namedThere, tryLocal, unsureLocal } from "./lib/local";
 import { followRecording, recordingCommand, refreshRoutines, stopRecording, tryRecording, useRecording } from "./lib/recording";
 import { endConversation, listenHandsFree } from "./lib/hands";
 import { noteSound } from "./lib/timing";
@@ -46,7 +46,10 @@ function listen_(request: boolean): void {
   // An answer to a question in the bar isn't a request either.
   answering = request ? beginAnswer() : null;
   forAgent = request && !useRecording.getState().active && answering === null;
-  if (forAgent) glanceNow();
+  if (forAgent) {
+    glanceNow();
+    void invoke("names_ready").catch(() => {});
+  }
   void startListening();
 }
 const words = (text: string) => text.toLowerCase().replace(/[.,!?;:"'“”״׳]+/g, " ").split(/\s+/).filter(Boolean);
@@ -117,9 +120,10 @@ function continuation(heard: string): string | null {
 
 /** Someone has begun to speak to George. Sending a picture takes longer than anything else
  *  in a round with the model, so the screen goes to it now: when the words are known, it's
- *  there. Not when it's the phone's screen that's meant, or what's said is being recorded. */
+ *  there. Not when it's the phone's screen that's meant, or what's said is being recorded,
+ *  and not if the user turned it off. */
 function glanceNow(): void {
-  if (phoneTarget() || useRecording.getState().active) return;
+  if (!useStore.getState().settings.earlyLook || phoneTarget() || useRecording.getState().active) return;
   const session = liveSession();
   if (session) void invoke("live_glance", session).catch(() => {});
 }
@@ -132,17 +136,52 @@ async function askAhead(said: string, token: number): Promise<boolean> {
   if (memoryCommand(said) || explicitFact(said) || /^(?:תזכור|זכור|תשמור בזיכרון|remember) /i.test(said)) return false;
   if (shortcutRequest(said) !== undefined) return false;
   const from = document.hasFocus() ? undefined : await invoke<FrontContext>("front_context").catch(() => undefined);
-  if (matchLocal(said, from?.app ?? "")) return false;
+  const local = matchLocal(said, from?.app ?? "");
+  if (local && !unsureLocal(local)) return false;
   const args = liveArgs(said, from);
   return !!args && (await invoke<boolean>("live_ahead", { token, ...args }).catch(() => false));
+}
+
+const notAtOnce = () => !!phoneTarget() || useRecording.getState().active || answering !== null || useTrial.getState().on;
+
+/** A simple command, at the first pause after it: the app is in front by the time the silence
+ *  would have shown that nothing more was coming. */
+async function doAtOnce(said: string): Promise<boolean> {
+  if (notAtOnce()) return false;
+  if (recordingCommand(said) || memoryCommand(said) || explicitFact(said)) return false;
+  return tryLocal(said, spokenFrom(), currentSpeech());
+}
+
+/** Said with the key held while a question was up. Held, it's for George for certain, so a
+ *  plain yes is enough and silence is a no. */
+function answerAloud(id: number, said: string): void {
+  const reply = replyTo(said);
+  if (reply === "wait") return;
+  if (reply === "more") return void sayFirst(said);
+  answerConfirm(id, reply === "approve" || reply === "yes");
+}
+
+/** Said to a question, and neither yes nor no: it's more for the work that asked, which has
+ *  it before the question is put off. Nothing is done here meanwhile, however simple: the
+ *  question is about what's on the screen now. */
+async function sayFirst(said: string): Promise<void> {
+  const chat = busyConversation();
+  if (chat) await sendMessage(said, { spoken: true, chat });
 }
 
 /** What was just said, in full: done on the spot if it's one of the things George does
  *  itself, otherwise handed to the agent. If the agent already has the start of it,
  *  only what's new goes. */
 async function heardRequest(heard: string): Promise<void> {
-  if (answering !== null) return answerAloud(answering, heard);
+  const asking = useConfirm.getState().asking;
+  if (answering !== null) {
+    if (asking?.id === answering) return answerAloud(answering, heard);
+    // It's over by now. What wasn't an answer to it is a request like any other.
+    answering = null;
+    if (replyTo(heard) !== "more") return;
+  }
   heardInTrial(heard);
+  if (asking) return sayFirst(heard);
   const given = handedOver.length > 0;
   const rest = given ? continuation(heard) : heard;
   handedOver = [];
@@ -152,7 +191,9 @@ async function heardRequest(heard: string): Promise<void> {
     if (tryRecording(heard, true)) return notAhead();
     const phone = phoneTarget();
     if (phone) return notAhead(), void sendMessage(heard, { spoken: true, phone });
-    if (await tryLocal(heard, spokenFrom(), currentSpeech())) return notAhead();
+    // "And go back to Claude", said while what came before it is still being done, comes after it.
+    const later = goesOn(heard) && Object.keys(useStore.getState().running).length > 0;
+    if (!later && (await tryLocal(heard, spokenFrom(), currentSpeech()))) return notAhead();
     return void sendMessage(heard, { spoken: true, from: spokenContext() });
   }
   // On a second listen the transcript read differently: the agent gets it whole.
@@ -277,6 +318,8 @@ export function App() {
       },
       stop: stopEverything,
       began: glanceNow,
+      reflex: doAtOnce,
+      there: async (said) => !notAtOnce() && namedThere(said),
       ahead: askAhead,
       dropAhead: (token) => void invoke("live_ahead_cancel", { token }).catch(() => {}),
     });

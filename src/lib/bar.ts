@@ -22,8 +22,8 @@ export interface BarState {
   /** An agent is working: the bar stays up for as long as that lasts. */
   busy: boolean;
   /** Asking before a step that can't be taken back: when time is up, and what happens then. */
-  confirm?: { id: number; until: number; strict: boolean; enter?: boolean };
-  /** In a conversation with no key held: whatever is said now is for George. */
+  confirm?: { id: number; until: number; strict: boolean; enter?: boolean; held?: boolean };
+  /** He's listening, whatever else he's doing: anything said now is for George. */
   awake: boolean;
   /** The main window has the user's eyes: the bar isn't needed. */
   watched: boolean;
@@ -42,9 +42,12 @@ function tail(text: string): string {
 export function current(): BarState {
   const st = useStore.getState();
   const voice = useVoice.getState();
-  const base = { muted: st.settings.muted, speaking: !!voice.speaking, busy: false, awake: useEar.getState().state === "awake", watched: document.hasFocus(), key: "", text: "" };
+  const ear = useEar.getState();
+  // Being tried out while setting up, he's in the middle of that window already.
+  const awake = ((ear.state === "awake" && !ear.problem) || voice.mic === "recording") && (st.settings.onboarded || !document.hasFocus());
+  const base = { muted: st.settings.muted, speaking: !!voice.speaking, busy: false, awake, watched: document.hasFocus(), key: "", text: "" };
   const asking = useConfirm.getState().asking;
-  if (asking) return { ...base, phase: "confirm", key: `confirm:${asking.id}`, text: asking.what, confirm: { id: asking.id, until: asking.until, strict: asking.strict, enter: asking.enter } };
+  if (asking) return { ...base, phase: "confirm", key: `confirm:${asking.id}`, text: asking.what, confirm: { id: asking.id, until: asking.until, strict: asking.strict, enter: asking.enter, held: asking.held } };
   if (voice.mic === "recording") return { ...base, phase: "listening" };
   if (voice.mic === "transcribing") return { ...base, phase: "transcribing" };
   // Something George just did itself: said in the bar, and gone again soon.

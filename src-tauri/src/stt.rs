@@ -350,6 +350,17 @@ pub async fn transcribe(
     if engine == "gemini" {
         return transcribe_gemini(api_key.trim(), audio_b64).await;
     }
+    transcribe_take(&audio_b64, &language, model, false).await
+}
+
+/// How much of Whisper's thirty seconds is listened to when it's done quickly: fifteen.
+/// Half the time, and now and then a word in another language comes out wrong.
+const QUICK_CONTEXT: u32 = 768;
+const QUICK_BYTES: usize = 16_000 * 2 * 9;
+
+/// The same on this computer only, whichever model does it. `quick` is for a short take whose
+/// words are only checked against the few commands George knows by heart.
+pub async fn transcribe_take(audio_b64: &str, language: &str, model: Option<String>, quick: bool) -> Result<String, String> {
     let audio = STANDARD.decode(audio_b64).map_err(|_| "The recording is empty.".to_string())?;
     #[cfg(windows)]
     if let Some(id) = model.as_deref().filter(|id| crate::whisper::model(id).is_ok_and(|m| m.own())) {
@@ -360,7 +371,10 @@ pub async fn transcribe(
         return if text.is_empty() { Err(NO_SPEECH.into()) } else { Ok(text) };
     }
     let _ = model;
-    transcribe_local(audio, &language).await
+    if quick && audio.len() > QUICK_BYTES {
+        return Err("too long to be done quickly".into());
+    }
+    transcribe_local(audio, language, quick).await
 }
 
 async fn transcribe_gemini(api_key: &str, audio_b64: String) -> Result<String, String> {
@@ -421,21 +435,25 @@ async fn transcribe_gemini(api_key: &str, audio_b64: String) -> Result<String, S
     if text.is_empty() { Err(NO_SPEECH.into()) } else { Ok(text) }
 }
 
-async fn transcribe_local(audio: Vec<u8>, language: &str) -> Result<String, String> {
+async fn transcribe_local(audio: Vec<u8>, language: &str, quick: bool) -> Result<String, String> {
     const DOWN: &str = "The local Whisper server isn't running. Check Voice in Settings.";
     let file = reqwest::multipart::Part::bytes(audio)
         .file_name("audio.wav")
         .mime_str("audio/wav")
         .map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .part("file", file)
         .text("language", language.to_string())
         .text("response_format", "json")
         .text("temperature", "0");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|_| DOWN.to_string())?;
+    if quick {
+        // Never tried again with other settings, as it is when Whisper doubts itself: then
+        // these words are left, and the ones written down in full are waited for.
+        form = form.text("audio_ctx", QUICK_CONTEXT.to_string()).text("temperature_inc", "0").text("no_timestamps", "true");
+    }
+    // One for all of them, so the way to the server stays open.
+    static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| reqwest::Client::builder().timeout(std::time::Duration::from_secs(90)).build().ok());
+    let client = CLIENT.as_ref().ok_or(DOWN)?;
     let response = client
         .post(format!("{}/inference", crate::whisper::SERVER))
         .multipart(form)

@@ -200,8 +200,12 @@ export const SETTINGS: Record<string, string> = {
   "Hold a key": "החזקת מקש",
   "George listens only while the talk key is down.": "ג׳ורג׳ מקשיב רק כשמקש הדיבור לחוץ.",
   "Say “Hey George”": "לומר ״Hey George״",
-  "Then just talk, also while he works or answers. After twenty quiet seconds, or “thanks, that's all”, he waits for his name again.":
-    "ואז פשוט מדברים, גם כשהוא עובד או עונה. אחרי עשרים שניות של שקט, או ״תודה, זה הכול״, הוא מחכה שוב לשמו.",
+  "Then just talk, also while he works or answers. After {time} of quiet, or “thanks, that's all”, he waits for his name again.":
+    "ואז פשוט מדברים, גם כשהוא עובד או עונה. אחרי {time} של שקט, או ״תודה, זה הכול״, הוא מחכה שוב לשמו.",
+  "How long he waits for your reply": "כמה זמן הוא ממתין לתשובה שלך",
+  "{n} seconds": "{n} שניות",
+  "1 minute": "דקה",
+  "{n} minutes": "{n} דקות",
   "The microphone stays on, and {system} shows that it does. What's heard is written down on this {computer}, and anything not meant for George is forgotten at once. Once he's awake, whatever he hears is a request, from anyone in the room. Headphones keep him from hearing himself. The talk key still works.":
     "המיקרופון נשאר פתוח, ו-{system} מציג זאת. מה שנשמע מתומלל ב-{computer} הזה, וכל מה שלא מיועד לג׳ורג׳ נשכח מיד. ברגע שהוא ער, כל מה שהוא שומע הוא בקשה, מכל מי שבחדר. אוזניות מונעות ממנו לשמוע את עצמו. מקש הדיבור ממשיך לעבוד.",
   "On this {computer}": "ב-{computer} הזה",
@@ -258,6 +262,9 @@ export const SETTINGS: Record<string, string> = {
   "Let George work on the screen": "לאפשר לג׳ורג׳ לעבוד על המסך",
   "It looks at your whole screen, and clicks and types for you when you ask, with the same model as the rest of the chat. While it works, pictures of the screen go to {company} (you're using {agent}), so close what you don't want seen. Move the mouse and it waits; press Escape twice and it stops.":
     "הוא רואה את כל המסך, ולוחץ ומקליד בשבילך כשמבקשים, עם אותו מודל כמו בשאר הצ׳אט. בזמן העבודה, תמונות של המסך נשלחות אל {company} (בשימוש: {agent}), אז כדאי לסגור את מה שלא רוצים שייראה. הזזת העכבר עוצרת אותו לרגע; שתי לחיצות על Escape עוצרות אותו.",
+  "Look at the screen as soon as I start talking": "להסתכל על המסך ברגע שאני מתחיל לדבר",
+  "George starts sooner this way. A picture of the screen goes to {company} when someone begins to speak while he's listening, before it's known what they'll ask. Off, the first picture is taken only once you've asked for something.":
+    "ככה ג׳ורג׳ מתחיל מהר יותר. תמונה של המסך נשלחת ל-{company} כשמישהו מתחיל לדבר בזמן שהוא מקשיב, עוד לפני שיודעים מה הבקשה. כשזה כבוי, התמונה הראשונה מצולמת רק אחרי שביקשת משהו.",
   "Optional. Finds open browser tabs and named buttons without a picture, and lets the agent finish a job inside an app.":
     "אופציונלי. מוצא כרטיסיות פתוחות בדפדפן וכפתורים לפי שם בלי צילום מסך, ומאפשר לסוכן לסיים משימה בתוך אפליקציה.",
   "It installs with npm, which isn't on this {computer}. Install Node.js from nodejs.org, then check again.":

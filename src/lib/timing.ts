@@ -220,7 +220,7 @@ export function noteLocal(action: LocalAction, startedAt: number, ok: boolean, s
     spoken: !!speech,
     action: action.kind,
     // What it tried to open or press. Not what was typed: that's the user's own words.
-    detail: "name" in action ? action.name : undefined,
+    detail: "name" in action ? action.name : action.kind === "scroll" ? `${action.lines}` : action.kind === "tab" ? (action.left ? "left" : "right") : undefined,
     end: ok ? "done" : "error",
     ms: {
       ...handsTiming(speech, now),

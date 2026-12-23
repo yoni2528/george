@@ -175,11 +175,43 @@ pub fn move_to(x: f64, y: f64) -> Result<(), String> {
 pub fn press_at(x: f64, y: f64, right: bool, count: i64) -> Result<(), String> {
     let (down, up, button) = if right { (3, 4, 1) } else { (1, 2, 0) };
     move_to(x, y)?;
+    if let Ok(mut last) = PRESSED.lock() {
+        *last = Some((x, y));
+    }
     for click in 1..=count {
         mouse(down, Point { x, y }, button, click)?;
         mouse(up, Point { x, y }, button, click)?;
     }
     Ok(())
+}
+
+/// Where George last pressed, and left the pointer.
+static PRESSED: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
+/// A scroll moves what's under the pointer. If that's still where George pressed, a chat in
+/// a list at the side as a rule, the list would move and not what was opened from it: then
+/// the pointer goes to the middle of the window first. Where the user put it, it stays.
+/// Not on the way down in an app whose chats open at their end: there's nothing below it,
+/// so it's the list that's meant.
+pub fn off_the_last_press(down: bool) {
+    let at = unsafe {
+        let event = CGEventCreate(null());
+        if event.is_null() {
+            return;
+        }
+        let at = CGEventGetLocation(event);
+        CFRelease(event);
+        at
+    };
+    let there = PRESSED.lock().ok().and_then(|mut p| p.take()).is_some_and(|(x, y)| (x - at.x).abs() < 3.0 && (y - at.y).abs() < 3.0);
+    if !there || down && crate::act::opens_at_its_end(&focus().bundle) {
+        return;
+    }
+    if let Some((x, y)) = front_window_centre() {
+        let _ = move_to(x, y);
+        // The app has to see where it is before the wheel turns.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
 }
 
 pub fn drag(from: (f64, f64), to: (f64, f64)) -> Result<(), String> {
@@ -282,24 +314,51 @@ pub fn front_window_centre() -> Option<(f64, f64)> {
             return None;
         }
         let mut middle = None;
-        if let Some(app) = ax_value(system, "AXFocusedApplication") {
-            if let Some(window) = ax_value(app, "AXFocusedWindow") {
-                let pair = |name: &str, kind: u32| {
-                    let value = ax_value(window, name)?;
-                    let mut pair = Point { x: 0.0, y: 0.0 };
-                    let read = AXValueGetValue(value, kind, &mut pair as *mut Point as *mut c_void);
-                    CFRelease(value);
-                    read.then_some(pair)
-                };
-                if let (Some(at), Some(size)) = (pair("AXPosition", 1), pair("AXSize", 2)) {
-                    middle = Some((at.x + size.x / 2.0, at.y + size.y / 2.0));
-                }
-                CFRelease(window);
-            }
+        // Asked for "the app with the keyboard", some give no window however long they've
+        // been on the screen: Claude and Spotify kept every open waiting its full 1.2 s.
+        // Asked by their number they do.
+        let asked = ax_value(system, "AXFocusedApplication").and_then(|app| {
+            let window = ax_value(app, "AXFocusedWindow");
             CFRelease(app);
+            window
+        });
+        let by_number = || {
+            let app = AXUIElementCreateApplication(front_pid()?);
+            if app.is_null() {
+                return None;
+            }
+            let window = ax_value(app, "AXFocusedWindow").or_else(|| ax_value(app, "AXMainWindow"));
+            CFRelease(app);
+            window
+        };
+        if let Some(window) = asked.or_else(by_number) {
+            let pair = |name: &str, kind: u32| {
+                let value = ax_value(window, name)?;
+                let mut pair = Point { x: 0.0, y: 0.0 };
+                let read = AXValueGetValue(value, kind, &mut pair as *mut Point as *mut c_void);
+                CFRelease(value);
+                read.then_some(pair)
+            };
+            if let (Some(at), Some(size)) = (pair("AXPosition", 1), pair("AXSize", 2)) {
+                middle = Some((at.x + size.x / 2.0, at.y + size.y / 2.0));
+            }
+            CFRelease(window);
         }
         CFRelease(system);
         middle
+    }
+}
+
+/// The number of the app in front.
+fn front_pid() -> Option<i32> {
+    unsafe {
+        let workspace: *mut objc2::runtime::AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let front: *mut objc2::runtime::AnyObject = objc2::msg_send![workspace, frontmostApplication];
+        if front.is_null() {
+            return None;
+        }
+        let pid: i32 = objc2::msg_send![front, processIdentifier];
+        (pid > 0).then_some(pid)
     }
 }
 
@@ -366,6 +425,7 @@ type CfRef = *const c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateSystemWide() -> CfRef;
+    fn AXUIElementCreateApplication(pid: i32) -> CfRef;
     fn AXUIElementCopyAttributeValue(element: CfRef, attribute: CfRef, value: *mut CfRef) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -405,6 +465,265 @@ unsafe fn ax_text(element: CfRef, name: &str) -> String {
     }
     CFRelease(value);
     out
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXUIElementCopyMultipleAttributeValues(element: CfRef, names: CfRef, options: u32, values: *mut CfRef) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CfRef, seconds: f32) -> i32;
+    fn AXUIElementSetAttributeValue(element: CfRef, name: CfRef, value: CfRef) -> i32;
+    fn AXUIElementPerformAction(element: CfRef, action: CfRef) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    #[link_name = "AXValueGetValue"]
+    fn ax_pair(value: CfRef, kind: u32, out: *mut c_void) -> bool;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFArrayCreate(alloc: CfRef, values: *const CfRef, count: isize, callbacks: *const c_void) -> CfRef;
+    fn CFArrayGetCount(array: CfRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFRetain(value: CfRef) -> CfRef;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: CfRef) -> bool;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(value: CfRef, kind: isize, out: *mut c_void) -> bool;
+    static kCFTypeArrayCallBacks: c_void;
+    static kCFBooleanTrue: CfRef;
+    static kCFBooleanFalse: CfRef;
+}
+
+/// Released when it's let go of.
+struct Held(CfRef);
+impl Drop for Held {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+unsafe fn cf_name(name: &str) -> Option<Held> {
+    let c = std::ffi::CString::new(name).ok()?;
+    let made = CFStringCreateWithCString(null(), c.as_ptr(), UTF8);
+    (!made.is_null()).then_some(Held(made))
+}
+
+/// Text that's borrowed, as a string. None for anything else, or for more than a name.
+unsafe fn cf_text(value: CfRef) -> Option<String> {
+    const LONGEST: isize = 160;
+    if value.is_null() || CFGetTypeID(value) != CFStringGetTypeID() || !(1..=LONGEST).contains(&CFStringGetLength(value)) {
+        return None;
+    }
+    let mut buffer = [0 as std::ffi::c_char; LONGEST as usize * 4 + 1];
+    CFStringGetCString(value, buffer.as_mut_ptr(), buffer.len() as isize, UTF8).then(|| std::ffi::CStr::from_ptr(buffer.as_ptr()).to_string_lossy().trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The window in front, by what it says is in it.
+pub struct Front {
+    pub pid: i32,
+    /// The page's address, when it's a browser's.
+    pub address: String,
+    pub window: (f64, f64, f64, f64),
+    pub spots: Vec<crate::names::Spot>,
+    /// Which of them are tabs that are open.
+    pub open: Vec<usize>,
+}
+
+/// The app's window with the keyboard, or its main one.
+unsafe fn window_by_number(pid: i32) -> Option<Held> {
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        return None;
+    }
+    let app = Held(app);
+    AXUIElementSetMessagingTimeout(app.0, 0.5);
+    ax_value(app.0, "AXFocusedWindow").or_else(|| ax_value(app.0, "AXMainWindow")).map(Held)
+}
+
+/// Everything in a window that has a name and is on the screen. `into_pages` goes into web
+/// pages too. None if there's more of it than there's time for: with only some of the names,
+/// nobody can say there's just one that fits.
+unsafe fn walk(window: &Held, into_pages: bool, mut each: impl FnMut(CfRef, crate::names::Spot)) -> Option<(f64, f64, f64, f64)> {
+    const MOST: usize = 9_000;
+    const TIME: std::time::Duration = std::time::Duration::from_millis(300);
+    let began = std::time::Instant::now();
+    let names: Vec<Held> = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXChildren", "AXPosition", "AXSize"].iter().filter_map(|n| cf_name(n)).collect();
+    let refs: Vec<CfRef> = names.iter().map(|n| n.0).collect();
+    let wanted = Held(CFArrayCreate(null(), refs.as_ptr(), refs.len() as isize, &raw const kCFTypeArrayCallBacks));
+    let mut frame: Option<(f64, f64, f64, f64)> = None;
+    let mut left = std::collections::VecDeque::from([Held(CFRetain(window.0))]);
+    let mut seen = 0;
+    while let Some(element) = left.pop_front() {
+        seen += 1;
+        if seen > MOST || began.elapsed() > TIME {
+            return None;
+        }
+        let mut values: CfRef = null();
+        if AXUIElementCopyMultipleAttributeValues(element.0, wanted.0, 0, &mut values) != 0 || values.is_null() {
+            continue;
+        }
+        let values = Held(values);
+        let value = |i: isize| if i < CFArrayGetCount(values.0) { CFArrayGetValueAtIndex(values.0, i) } else { null() };
+        let pair = |i: isize, kind: u32| {
+            let v = value(i);
+            let mut pair = Point { x: 0.0, y: 0.0 };
+            (!v.is_null() && CFGetTypeID(v) == AXValueGetTypeID() && ax_pair(v, kind, &mut pair as *mut Point as *mut c_void)).then_some(pair)
+        };
+        let role = cf_text(value(0)).unwrap_or_default();
+        if let (Some(at), Some(size)) = (pair(5, 1), pair(6, 2)) {
+            let place = (at.x, at.y, size.x, size.y);
+            let (wx, wy, ww, wh) = *frame.get_or_insert(place);
+            let (mx, my) = (at.x + size.x / 2.0, at.y + size.y / 2.0);
+            // Scrolled out of sight, it has no height, or is past the edge.
+            if seen > 1 && size.x >= 6.0 && size.y >= 6.0 && mx > wx && mx < wx + ww && my > wy && my < wy + wh {
+                // What's typed into a field isn't what the field is called.
+                let holds_text = matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSecureTextField" | "AXSearchField");
+                let name = cf_text(value(1)).or_else(|| cf_text(value(2))).or_else(|| cf_text(value(3)).filter(|_| !holds_text));
+                if let Some(name) = name {
+                    let takes_press = holds_text || matches!(role.as_str(), "AXButton" | "AXLink" | "AXRadioButton" | "AXCheckBox" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton" | "AXTab" | "AXCell" | "AXRow" | "AXDisclosureTriangle");
+                    each(element.0, crate::names::Spot { role: role.clone(), name, x: at.x, y: at.y, w: size.x, h: size.y, takes_press });
+                }
+            }
+        }
+        if role == "AXWebArea" && !into_pages {
+            continue;
+        }
+        let children = value(4);
+        if !children.is_null() && CFGetTypeID(children) == CFArrayGetTypeID() {
+            for i in 0..CFArrayGetCount(children) {
+                left.push_back(Held(CFRetain(CFArrayGetValueAtIndex(children, i))));
+            }
+        }
+    }
+    frame
+}
+
+pub fn names_in_front() -> Option<Front> {
+    names_of(front_pid().filter(|p| *p != std::process::id() as i32)?)
+}
+
+fn names_of(pid: i32) -> Option<Front> {
+    let (mut spots, mut open) = (Vec::new(), Vec::new());
+    unsafe {
+        let in_front = window_by_number(pid)?;
+        let window = walk(&in_front, true, |element, spot: crate::names::Spot| {
+            if spot.is_tab() && is_on(element) {
+                open.push(spots.len());
+            }
+            spots.push(spot);
+        })?;
+        Some(Front { pid, address: ax_text(in_front.0, "AXDocument"), window, spots, open })
+    }
+}
+
+/// The apps that were asked for their names, and when someone last talked to George.
+static ASKED: std::sync::Mutex<(Vec<i32>, Option<std::time::Instant>)> = std::sync::Mutex::new((Vec::new(), None));
+/// How long after that they go on keeping them ready.
+const KEPT_READY: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Apps made with Electron describe their window only once something that reads screens asks.
+fn describe_yourself(pid: i32, on: bool) -> bool {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let app = Held(app);
+        AXUIElementSetMessagingTimeout(app.0, 0.5);
+        cf_name("AXManualAccessibility").is_some_and(|name| AXUIElementSetAttributeValue(app.0, name.0, if on { kCFBooleanTrue } else { kCFBooleanFalse }) == 0)
+    }
+}
+
+pub fn ask_for_names() {
+    let Some(pid) = front_pid().filter(|p| *p != std::process::id() as i32) else { return };
+    // With VoiceOver on they do it anyway, and it isn't George's to turn off again.
+    let voice_over: bool = unsafe {
+        let workspace: *mut objc2::runtime::AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        objc2::msg_send![workspace, isVoiceOverEnabled]
+    };
+    if voice_over {
+        return;
+    }
+    let Ok(mut asked) = ASKED.lock() else { return };
+    let watched = asked.1.replace(std::time::Instant::now()).is_some();
+    if !asked.0.contains(&pid) && describe_yourself(pid, true) {
+        asked.0.push(pid);
+    }
+    drop(asked);
+    if !watched {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            if ASKED.lock().map_or(true, |a| a.1.is_none_or(|at| at.elapsed() > KEPT_READY)) {
+                return names_no_more();
+            }
+        });
+    }
+}
+
+/// It's work for the app to keep that up, so it's let off once nobody is talking to George.
+pub fn names_no_more() {
+    let (asked, _) = ASKED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    for pid in asked {
+        describe_yourself(pid, false);
+    }
+}
+
+/// A tab of a browser's, that can be gone to.
+pub struct Tab {
+    pub spot: crate::names::Spot,
+    element: Held,
+}
+
+/// Whether a tab is the open one, or a button of several the one that's chosen.
+unsafe fn is_on(element: CfRef) -> bool {
+    let Some(value) = ax_value(element, "AXValue").map(Held) else { return false };
+    let kind = CFGetTypeID(value.0);
+    let mut on = 0i32;
+    kind == CFBooleanGetTypeID() && CFBooleanGetValue(value.0) || kind == CFNumberGetTypeID() && CFNumberGetValue(value.0, 3, &mut on as *mut i32 as *mut c_void) && on == 1
+}
+
+impl Tab {
+    pub fn is_open(&self) -> bool {
+        unsafe { is_on(self.element.0) }
+    }
+
+    pub fn go(&self) -> bool {
+        unsafe { cf_name("AXPress").is_some_and(|press| AXUIElementPerformAction(self.element.0, press.0) == 0) }
+    }
+}
+
+/// The tabs of an app that's running, in its window. Its pages aren't looked into.
+pub fn tabs_of(app: &str) -> Vec<Tab> {
+    let mut tabs = Vec::new();
+    unsafe {
+        let Some(window) = running(app).and_then(|pid| window_by_number(pid)) else { return tabs };
+        walk(&window, false, |element, spot| {
+            if spot.is_tab() {
+                tabs.push(Tab { spot, element: Held(CFRetain(element)) });
+            }
+        });
+    }
+    tabs
+}
+
+/// The number of an app that's running, by its name.
+fn running(app: &str) -> Option<i32> {
+    unsafe {
+        let workspace: *mut objc2::runtime::AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let apps: *mut objc2::runtime::AnyObject = objc2::msg_send![workspace, runningApplications];
+        let count: usize = objc2::msg_send![apps, count];
+        for i in 0..count {
+            let one: *mut objc2::runtime::AnyObject = objc2::msg_send![apps, objectAtIndex: i];
+            let name: *mut objc2::runtime::AnyObject = objc2::msg_send![one, localizedName];
+            if name.is_null() {
+                continue;
+            }
+            let text: *const std::ffi::c_char = objc2::msg_send![name, UTF8String];
+            if !text.is_null() && std::ffi::CStr::from_ptr(text).to_string_lossy() == app {
+                return Some(objc2::msg_send![one, processIdentifier]);
+            }
+        }
+    }
+    None
 }
 
 /// Needs the Accessibility permission for everything but the app's name; without it
@@ -487,5 +806,50 @@ mod tests {
         let two = strokes(0x12_0000, 35);
         assert_eq!(two.len(), 6);
         assert_eq!(two.last().unwrap().2, 0);
+    }
+
+    /// Reads only. What's asked for is in NAMES, one to a line: cargo test --lib names_on_the_screen -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn names_on_the_screen() {
+        // Another app than the one in front: APP=Claude.
+        let app = std::env::var("APP").unwrap_or_else(|_| front_app());
+        let pid = running(&app).expect("not running");
+        describe_yourself(pid, true);
+        let asked = std::time::Instant::now();
+        while names_of(pid).map_or(0, |f| f.spots.len()) < 20 && asked.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        println!("{app} has them after {:?}; in front: {}", asked.elapsed(), front_app());
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let front = names_of(pid).expect("no names");
+            println!("{app}: {} names, {} of them take a press, in {:?}", front.spots.len(), front.spots.iter().filter(|s| s.takes_press).count(), began.elapsed());
+        }
+        let front = names_of(pid).unwrap();
+        for said in std::env::var("NAMES").unwrap_or_default().lines() {
+            let began = std::time::Instant::now();
+            let found = crate::names::meant(&front.spots, said, Default::default(), front.window);
+            println!("  {said} -> {} ({:?})", found.map(|s| s.name.as_str()).unwrap_or("(left to the model)"), began.elapsed());
+        }
+        // Past requests, one to a line as the window makes them out: where each would go.
+        for line in std::env::var("ASKED").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines() {
+            let (asked, said) = line.split_once('\t').unwrap_or((line, ""));
+            println!("  {said} => {}", crate::names::would_press(asked, &front.spots, front.window));
+        }
+        let began = std::time::Instant::now();
+        let tabs = tabs_of("Google Chrome");
+        println!("tabs of Google Chrome: {} in {:?}, of them open: {}", tabs.len(), began.elapsed(), tabs.iter().filter(|t| t.is_open()).count());
+        describe_yourself(pid, false);
+    }
+
+    /// Reads only: cargo test --lib the_window_in_front_is_found -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn the_window_in_front_is_found() {
+        let began = std::time::Instant::now();
+        let middle = front_window_centre();
+        println!("{}: {} in {:?}", front_app(), if middle.is_some() { "window found" } else { "no window" }, began.elapsed());
+        assert!(middle.is_some());
     }
 }

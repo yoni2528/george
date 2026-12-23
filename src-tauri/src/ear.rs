@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -24,6 +24,10 @@ const PAUSE_MS: u32 = 320;
 /// In a conversation they're written down sooner. If that was the end, the model is asked
 /// while the silence is still being listened to, and each of these is time off the answer.
 const PAUSE_AWAKE_MS: u32 = 200;
+/// In a conversation, the least silence that may turn out to be a pause. Writing the words
+/// down starts here, so that when the pause is there they are too. Many of these are only
+/// a stop between two sounds: what was started for one is dropped at the next.
+const HUSH_MS: u32 = 60;
 /// And this much is the end. In a conversation people stop to think.
 const END_ASLEEP_MS: u32 = 450;
 const END_AWAKE_MS: u32 = 850;
@@ -56,7 +60,10 @@ static PROBLEM: Mutex<String> = Mutex::new(String::new());
 enum News {
     Start(u64),
     /// A pause, with everything said in this utterance.
-    Pause(u64, Vec<i16>),
+    /// Which hush it grew out of comes along; 0 for none.
+    Pause(u64, u32, Vec<i16>),
+    /// Quiet for a moment, with everything said so far. Counted from 1 in each utterance.
+    Hush(u64, u32, Vec<i16>),
     /// It went on after all.
     More(u64),
     /// Over. The sound comes along only if it isn't what the last pause had.
@@ -73,6 +80,7 @@ struct Utterance {
     peak: f32,
     paused: bool,
     resumed: bool,
+    hushes: u32,
 }
 
 /// Cuts a stream of sound into utterances. Rooms and microphones differ a great deal in
@@ -127,7 +135,7 @@ impl Cutter {
             if self.recent.iter().filter(|l| **l).count() >= 5 {
                 let id = self.next;
                 self.next += 1;
-                self.now = Some(Utterance { id, samples: self.before.drain(..).collect(), loud_ms: 5 * FRAME_MS, quiet_ms: 0, peak: level, paused: false, resumed: false });
+                self.now = Some(Utterance { id, samples: self.before.drain(..).collect(), loud_ms: 5 * FRAME_MS, quiet_ms: 0, peak: level, paused: false, resumed: false, hushes: 0 });
                 news.push(News::Start(id));
             }
             return;
@@ -147,9 +155,13 @@ impl Cutter {
             now.quiet_ms += FRAME_MS;
         }
         let spoke = now.loud_ms >= LEAST_MS;
+        if awake && spoke && !now.paused && now.quiet_ms == HUSH_MS {
+            now.hushes += 1;
+            news.push(News::Hush(now.id, now.hushes, now.samples.clone()));
+        }
         if spoke && !now.paused && now.quiet_ms >= if awake { PAUSE_AWAKE_MS } else { PAUSE_MS } {
             now.paused = true;
-            news.push(News::Pause(now.id, now.samples.clone()));
+            news.push(News::Pause(now.id, now.hushes, now.samples.clone()));
         }
         let short = awake && now.paused && now.id == SHORT_ID.load(SeqCst);
         let over = now.quiet_ms >= if short { SHORT_END_MS } else if awake { END_AWAKE_MS } else { END_ASLEEP_MS };
@@ -262,7 +274,14 @@ fn listen(app: &AppHandle, turn: u64, first: &mut u64) -> Result<(), String> {
                     let wav = |samples: &[i16]| stt::encode_take(samples, 1, RATE).unwrap_or_default();
                     let _ = match &news {
                         News::Start(id) => app.emit_to("main", "ear:start", json!({ "id": id })),
-                        News::Pause(id, samples) => app.emit_to("main", "ear:pause", json!({ "id": id, "wav": wav(samples) })),
+                        News::Hush(id, hush, samples) => {
+                            if let Ok(mut held) = HUSHED.lock() {
+                                *held = Some((*id, *hush, Arc::new(wav(samples))));
+                            }
+                            NEWEST.send_replace((*id, *hush));
+                            app.emit_to("main", "ear:hush", json!({ "id": id, "hush": hush, "ms": samples.len() / (RATE as usize / 1000) }))
+                        }
+                        News::Pause(id, hush, samples) => app.emit_to("main", "ear:pause", json!({ "id": id, "hush": hush, "wav": wav(samples) })),
                         News::More(id) => app.emit_to("main", "ear:more", json!({ "id": id })),
                         News::End(id, samples, quiet, short) => app.emit_to("main", "ear:end", json!({ "id": id, "quiet": quiet, "short": short, "wav": samples.as_deref().map(wav) })),
                         News::Nothing(id) => app.emit_to("main", "ear:nothing", json!({ "id": id })),
@@ -330,6 +349,23 @@ pub fn ear_awake(on: bool) {
     AWAKE.store(on, SeqCst);
 }
 
+/// The sound up to the newest hush, and which that is.
+static HUSHED: Mutex<Option<(u64, u32, Arc<String>)>> = Mutex::new(None);
+static NEWEST: LazyLock<tokio::sync::watch::Sender<(u64, u32)>> = LazyLock::new(|| tokio::sync::watch::channel((0, 0)).0);
+
+/// What was said up to a hush, written down. `quick` takes half the time, and is good
+/// enough to know a simple command by; words for the model are written down in full. Given
+/// up as soon as there's a newer hush, which has these words and more.
+#[tauri::command]
+pub async fn ear_text(id: u64, hush: u32, quick: bool, language: String, model: Option<String>) -> Result<String, String> {
+    let sound = HUSHED.lock().ok().and_then(|held| held.as_ref().filter(|(i, h, _)| (*i, *h) == (id, hush)).map(|(_, _, sound)| sound.clone())).ok_or("there's a newer one")?;
+    let mut newest = NEWEST.subscribe();
+    tokio::select! {
+        said = stt::transcribe_take(&sound, &language, model, quick) => said,
+        _ = newest.wait_for(|n| *n != (id, hush)) => Err("there's a newer one".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,7 +376,7 @@ mod tests {
 
     /// The kinds of news, in order.
     fn kinds(news: &[News]) -> String {
-        news.iter().map(|n| match n { News::Start(_) => 'S', News::Pause(..) => 'P', News::More(_) => 'M', News::End(_, Some(_), ..) => 'E', News::End(_, None, ..) => 'e', News::Nothing(_) => 'n' }).collect()
+        news.iter().map(|n| match n { News::Start(_) => 'S', News::Pause(..) => 'P', News::Hush(..) => 'h', News::More(_) => 'M', News::End(_, Some(_), ..) => 'E', News::End(_, None, ..) => 'e', News::Nothing(_) => 'n' }).collect()
     }
 
     #[test]
@@ -350,14 +386,14 @@ mod tests {
         let news = cutter.push(&sound, false);
         assert_eq!(kinds(&news), "SPeSPe");
         // The sound has the moment before it was noticed, and all of the words.
-        let News::Pause(1, said) = &news[1] else { panic!() };
+        let News::Pause(1, 0, said) = &news[1] else { panic!() };
         assert!((said.len() as u32 * 1000 / RATE) > 1200, "{}", said.len());
     }
 
     #[test]
     fn in_a_conversation_a_breath_is_not_the_end() {
         let sound = [tone(1500, 0.001), tone(600, 0.1), tone(600, 0.001), tone(600, 0.1), tone(1200, 0.001)].concat();
-        assert_eq!(kinds(&Cutter::new(1).push(&sound, true)), "SPMPe");
+        assert_eq!(kinds(&Cutter::new(1).push(&sound, true)), "ShPMhPe");
         assert_eq!(kinds(&Cutter::new(1).push(&sound, false)), "SPeSPe");
     }
 
@@ -367,19 +403,29 @@ mod tests {
         let mut cutter = Cutter::new(id);
         let voice = tone(600, 0.1);
         let first = [voice.clone(), tone(320, 0.001)].concat();
-        assert_eq!(kinds(&cutter.push(&first, true)), "SP");
+        assert_eq!(kinds(&cutter.push(&first, true)), "ShP");
         SHORT_ID.store(id, SeqCst);
         let end = cutter.push(&tone(320, 0.001), true);
         assert!(matches!(&end[..], [News::End(_, None, 640, true)]));
         let mut resumed = Cutter::new(id);
         let correction = [voice.clone(), tone(600, 0.001), voice.clone(), tone(900, 0.001)].concat();
         let news = resumed.push(&correction, true);
-        assert_eq!(kinds(&news), "SPMPe");
+        assert_eq!(kinds(&news), "ShPMhPe");
         assert!(matches!(news.last(), Some(News::End(_, None, 860, false))));
         let baseline = cutter.push(&[voice, tone(900, 0.001)].concat(), true);
         assert!(matches!(baseline.last(), Some(News::End(_, None, 860, false))));
         println!("audio frames: normal 860 ms, short 640 ms, corrected 860 ms");
         SHORT_ID.store(0, SeqCst);
+    }
+
+    #[test]
+    fn a_hush_that_isnt_a_pause_is_told_from_the_one_that_is() {
+        let sound = [tone(1500, 0.001), tone(400, 0.1), tone(100, 0.001), tone(400, 0.1), tone(300, 0.001)].concat();
+        let news = Cutter::new(7).push(&sound, true);
+        assert_eq!(kinds(&news), "ShhP");
+        // The pause names the second, and the sound it grew out of had all of the words.
+        let (News::Hush(7, 2, early), News::Pause(7, 2, said)) = (&news[2], &news[3]) else { panic!("{:?}", kinds(&news)) };
+        assert_eq!((said.len() - early.len()) as u32 * 1000 / RATE, PAUSE_AWAKE_MS - HUSH_MS);
     }
 
     #[test]
@@ -412,7 +458,7 @@ mod tests {
         let awake = std::env::var("EAR_AWAKE").is_ok();
         for news in Cutter::new(1).push(&sound, awake) {
             match news {
-                News::Pause(id, s) => {
+                News::Pause(id, _, s) => {
                     println!("pause {id} {} ms", s.len() / 16);
                     let mut out = hound::WavWriter::create(format!("{}.{id}.wav", std::env::var("EAR_WAV").unwrap()), wav.spec()).unwrap();
                     s.iter().for_each(|s| out.write_sample(*s).unwrap());

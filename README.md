@@ -200,11 +200,16 @@ question. Don't leave him alone with anything you couldn't bear to lose.
 
 | Stays | Goes to the company whose model you picked |
 |---|---|
-| Your voice, when Whisper does the listening | **Pictures of your whole screen, while he works on it** |
-| Chats and settings | What you ask, and what the agent reads to answer |
+| Your voice, when Whisper does the listening | **Pictures of your whole screen: when you begin to speak to him, and while he works on it** |
+| Chats, settings and what he remembers about you | What you ask, with anything he remembers that bears on it, and what the agent reads to answer |
 | Recordings and routines | The steps of a recording, when you hand it over |
 
-Working on the screen is off until you turn it on. If you choose cloud transcription instead of
+Working on the screen is off until you turn it on. On a Mac, the first picture is taken as soon as
+someone begins to speak while he's listening, so that he starts sooner. Turn that off in Settings,
+Mac control, and none is taken until you've asked for something. Names and preferences he learns
+are in Settings, Memory, where you can change them or turn it off.
+
+If you choose cloud transcription instead of
 Whisper, your recorded speech goes to Google. With “Hey George” on, the microphone stays open and
 anyone in the room can ask; what isn't for him is forgotten at once.
 
